@@ -1,0 +1,13 @@
+{
+  "name": "PNAS",
+  "notes": "Widths from the PNAS author templates (8.7 / 11.4 / 17.8 cm). Text 6-12 pt after reduction. Check the current guidelines before submission.",
+  "widths": {"1 column": 87, "1.5 column": 114, "2 column": 178},
+  "default_width": "1 column",
+  "max_height": 225,
+  "style": {
+    "font_family": "sans-serif",
+    "font_names": "Arial, Helvetica, DejaVu Sans",
+    "font_size": 7, "label_size": 7, "tick_label_size": 6, "title_size": 7, "legend_size": 6,
+    "panel_label_size": 8, "panel_label_weight": "bold", "panel_label_format": "A"
+  }
+}

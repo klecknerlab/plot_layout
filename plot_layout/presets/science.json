@@ -1,0 +1,12 @@
+{
+  "name": "Science",
+  "notes": "Column widths NOT verified against the current AAAS instructions -- please check before submission. Panel labels bold uppercase.",
+  "widths": {"1 column": 57, "2 column": 121, "3 column": 184},
+  "default_width": "1 column",
+  "style": {
+    "font_family": "sans-serif",
+    "font_names": "Helvetica, Arial, DejaVu Sans",
+    "font_size": 7, "label_size": 7, "tick_label_size": 6, "title_size": 7, "legend_size": 6,
+    "panel_label_size": 8, "panel_label_weight": "bold", "panel_label_format": "A"
+  }
+}

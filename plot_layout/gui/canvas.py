@@ -1,0 +1,492 @@
+"""The preview canvas: a QGraphicsScene in millimetres."""
+
+import os
+
+from .qt import QtCore, QtGui, QtWidgets, Qt, Signal
+from ..units import from_mm, to_mm
+from ..model import ImageItem
+from . import render
+from .snap import SnapSettings, Snapper, drag_geometry
+
+QPointF, QRectF = QtCore.QPointF, QtCore.QRectF
+
+HANDLE_PX = 7          # size of resize handles, screen pixels
+GRAB_PX = 5            # tolerance for grabbing edges, screen pixels
+SELECT_COLOR = QtGui.QColor(30, 120, 230)
+GUIDE_COLOR = QtGui.QColor(230, 0, 160)
+GRID_COLOR = QtGui.QColor(215, 225, 240)
+MIN_GRID_PX = 6        # do not draw grid lines closer than this on screen
+
+#: Resolution that dragged positions are rounded to, per display unit.
+DRAG_RESOLUTION = {'mm': 0.1, 'cm': 0.01, 'in': 0.01, 'pt': 0.5}
+#: Arrow-key nudge (normal, with shift), per display unit.
+NUDGE = {'mm': (0.1, 1.0), 'cm': (0.01, 0.1), 'in': (0.01, 0.1), 'pt': (0.5, 5.0)}
+
+CURSORS = {
+    'l': Qt.SizeHorCursor, 'r': Qt.SizeHorCursor, 't': Qt.SizeVerCursor, 'b': Qt.SizeVerCursor,
+    'tl': Qt.SizeFDiagCursor, 'br': Qt.SizeFDiagCursor,
+    'tr': Qt.SizeBDiagCursor, 'bl': Qt.SizeBDiagCursor,
+    'move': Qt.SizeAllCursor,
+}
+
+
+def round_to_unit(v_mm, unit):
+    res = DRAG_RESOLUTION.get(unit, 0.1)
+    return to_mm(round(from_mm(v_mm, unit) / res) * res, unit)
+
+
+class PageItem(QtWidgets.QGraphicsRectItem):
+    """The white page; also draws the snap grid (below all items)."""
+
+    def __init__(self, pscene):
+        super().__init__()
+        self.pscene = pscene
+        self.setBrush(QtGui.QColor('white'))
+        pen = QtGui.QPen(QtGui.QColor(120, 120, 120), 0)
+        self.setPen(pen)
+        self.setZValue(-1)
+
+    def paint(self, painter, option, widget=None):
+        super().paint(painter, option, widget)
+        snap = self.pscene.snap
+        if not snap.show_grid or snap.grid_mm <= 0:
+            return
+        r = self.rect()
+        step = snap.grid_mm
+        # Thin out the lines when zoomed out.
+        while step * self.pscene.px_per_mm < MIN_GRID_PX:
+            step *= 5
+        painter.setPen(QtGui.QPen(GRID_COLOR, 0))
+        n = int(r.width() / step) + 1
+        for i in range(n):
+            x = r.left() + i * step
+            painter.drawLine(QtCore.QLineF(x, r.top(), x, r.bottom()))
+        n = int(r.height() / step) + 1
+        for i in range(n):          # grid measured from the bottom left
+            y = r.bottom() - i * step
+            painter.drawLine(QtCore.QLineF(r.left(), y, r.right(), y))
+
+
+class ItemGfx(QtWidgets.QGraphicsItem):
+    """Graphics for one layout item.  Geometry lives in the model; during a
+    drag a temporary geometry is shown and committed on release."""
+
+    def __init__(self, pscene, item_id):
+        super().__init__()
+        self.pscene = pscene
+        self.item_id = item_id
+        self.dl = render.DisplayList()
+        self.drag_geom = None
+        self._drag = None
+        self._bounds = QRectF()
+        self._hit = QRectF()
+        self.setAcceptHoverEvents(True)
+
+    # -- model access -------------------------------------------------------
+    def model_item(self):
+        return self.pscene.doc.layout.get(self.item_id)
+
+    def geom(self):
+        if self.drag_geom is not None:
+            return self.drag_geom
+        item = self.model_item()
+        if item.HAS_BOX:
+            return (item.x, item.y, item.w, item.h)
+        return (item.x, item.y)
+
+    # -- building -----------------------------------------------------------
+    def rebuild(self):
+        item = self.model_item()
+        if item is None:
+            return
+        ctx = self.pscene.ctx
+        self.dl = render.build_item(ctx, item, self.geom())
+        if item.HAS_BOX:
+            hit = render.scene_rect(ctx, self.geom())
+        else:
+            hit = QRectF(self.dl.bounds)
+        margin = (HANDLE_PX + 2) / max(self.pscene.px_per_mm, 1e-3)
+        self.prepareGeometryChange()
+        self._hit = hit
+        self._bounds = self.dl.bounds.united(hit).adjusted(-margin, -margin, margin, margin)
+        self.update()
+
+    def boundingRect(self):
+        return self._bounds
+
+    def shape(self):
+        tol = GRAB_PX / max(self.pscene.px_per_mm, 1e-3)
+        path = QtGui.QPainterPath()
+        path.addRect(self._hit.adjusted(-tol, -tol, tol, tol))
+        return path
+
+    # -- painting -----------------------------------------------------------
+    def paint(self, painter, option, widget=None):
+        self.dl.paint(painter)
+        if self.pscene.show_extents and self.model_item().HAS_BOX \
+                and not isinstance(self.model_item(), ImageItem):
+            pen = QtGui.QPen(QtGui.QColor(160, 160, 160), 0, Qt.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self.dl.extent)
+        if self.pscene.selected == self.item_id:
+            pen = QtGui.QPen(SELECT_COLOR, 0)
+            painter.setPen(pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRect(self._hit)
+            if self.model_item().HAS_BOX:
+                hs = HANDLE_PX / max(self.pscene.px_per_mm, 1e-3)
+                painter.setBrush(QtGui.QColor('white'))
+                for p in self._handle_points().values():
+                    painter.drawRect(QRectF(p.x() - hs / 2, p.y() - hs / 2, hs, hs))
+
+    def _handle_points(self):
+        r = self._hit
+        c = r.center()
+        return {'tl': r.topLeft(), 't': QPointF(c.x(), r.top()), 'tr': r.topRight(),
+                'r': QPointF(r.right(), c.y()), 'br': r.bottomRight(),
+                'b': QPointF(c.x(), r.bottom()), 'bl': r.bottomLeft(), 'l': QPointF(r.left(), c.y())}
+
+    def handle_at(self, pos):
+        item = self.model_item()
+        if item is None:
+            return None
+        if not item.HAS_BOX:
+            return 'move'
+        tol = GRAB_PX / max(self.pscene.px_per_mm, 1e-3)
+        r = self._hit
+        if not r.adjusted(-tol, -tol, tol, tol).contains(pos):
+            return None
+        h = ''
+        if abs(pos.y() - r.top()) <= tol:
+            h += 't'
+        elif abs(pos.y() - r.bottom()) <= tol:
+            h += 'b'
+        if abs(pos.x() - r.left()) <= tol:
+            h += 'l'
+        elif abs(pos.x() - r.right()) <= tol:
+            h += 'r'
+        if h in ('tl', 'tr', 'bl', 'br'):
+            return h
+        # Thin items (e.g. colorbars) would be all edge: until selected, grab to move.
+        big = r.width() > 4 * tol and r.height() > 4 * tol
+        if h and (big or self.pscene.selected == self.item_id):
+            return h
+        return 'move'
+
+    # -- interaction --------------------------------------------------------
+    def hoverMoveEvent(self, event):
+        h = self.handle_at(event.pos())
+        self.setCursor(CURSORS.get(h, Qt.ArrowCursor))
+
+    def hoverLeaveEvent(self, event):
+        self.unsetCursor()
+
+    def mousePressEvent(self, event):
+        if event.button() != Qt.LeftButton:
+            event.ignore()
+            return
+        self.pscene.select(self.item_id)
+        handle = self.handle_at(event.pos())
+        layout = self.pscene.doc.layout
+        unit = layout.display_unit
+        snapper = Snapper(layout, self.item_id, self.pscene.snap, self.pscene.px_per_mm,
+                          lambda v: round_to_unit(v, unit))
+        self._drag = (handle or 'move', event.scenePos(), self.geom(), snapper)
+        event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag is None:
+            return
+        handle, start, g0, snapper = self._drag
+        item = self.model_item()
+        d = event.scenePos() - start
+        dx, dy = d.x(), -d.y()      # model y points up
+        mods = event.modifiers()
+        if mods & Qt.ShiftModifier and handle == 'move':
+            if abs(dx) > abs(dy):
+                dy = 0.0
+            else:
+                dx = 0.0
+        # Alt (Option on macOS) temporarily disables snapping.
+        snapper.begin(disabled=bool(mods & Qt.AltModifier))
+        self.drag_geom = drag_geometry(item, handle, g0, dx, dy, snapper)
+        if mods & Qt.ShiftModifier and handle == 'move':
+            # Keep the constrained coordinate exactly where it was.
+            g = list(self.drag_geom)
+            if dx == 0.0:
+                g[0] = g0[0]
+            if dy == 0.0:
+                g[1] = g0[1]
+            self.drag_geom = tuple(g)
+            snapper.guides = [gd for gd in snapper.guides
+                              if (gd.axis == 'x' and dx != 0.0) or (gd.axis == 'y' and dy != 0.0)]
+        self.pscene.set_guides(snapper.guides)
+        self.rebuild()
+        msg = self.pscene.describe(item, self.drag_geom)
+        if snapper.guides:
+            msg += '   snapped to: ' + ', '.join(g.label for g in snapper.guides)
+        self.pscene.status.emit(msg)
+
+    def mouseReleaseEvent(self, event):
+        if self._drag is None:
+            return
+        self.pscene.set_guides([])
+        geom, self.drag_geom, self._drag = self.drag_geom, None, None
+        item = self.model_item()
+        if geom is None or item is None:
+            return
+        keys = ('x', 'y', 'w', 'h') if item.HAS_BOX else ('x', 'y')
+        iid = self.item_id
+
+        def fn(layout):
+            it = layout.get(iid)
+            for k, v in zip(keys, geom):
+                setattr(it, k, v)
+        verb = 'Move' if self._is_move(keys, geom, item) else 'Resize'
+        self.pscene.doc.edit(f'{verb} {item.name}', fn)
+        self.rebuild()
+
+    @staticmethod
+    def _is_move(keys, geom, item):
+        return len(keys) == 2 or (abs(geom[2] - item.w) < 1e-9 and abs(geom[3] - item.h) < 1e-9)
+
+
+class PreviewScene(QtWidgets.QGraphicsScene):
+    #: Emitted with the selected item id (or None for the figure).
+    selection_changed = Signal(object)
+    status = Signal(str)
+
+    def __init__(self, doc, media, parent=None):
+        super().__init__(parent)
+        self.doc = doc
+        self.media = media
+        self.gfx = {}
+        self.selected = None
+        self.show_extents = True
+        self.px_per_mm = 4.0
+        self._fonts = None
+        self._font_key = None
+        self.ctx = None
+        self.snap = SnapSettings()
+        self.guides = []
+        self.page = PageItem(self)
+        self.addItem(self.page)
+
+    # -- sync with the model --------------------------------------------------
+    def sync(self):
+        layout = self.doc.layout
+        s = layout.style
+        key = (s.font_family, s.font_names)
+        if key != self._font_key:
+            self._fonts = render.Fonts(s)
+            self._font_key = key
+        self.ctx = render.Context(layout, self._fonts, self.media, self.doc.base_dir)
+
+        W, H = layout.width, layout.height
+        self.page.setRect(0, 0, W, H)
+        m = 0.25 * max(W, H) + 10
+        self.setSceneRect(QRectF(-m, -m, W + 2 * m, H + 2 * m))
+
+        ids = [item.id for item in layout.items]
+        for iid in list(self.gfx):
+            if iid not in ids:
+                g = self.gfx.pop(iid)
+                self.removeItem(g)
+        for z, iid in enumerate(ids):
+            g = self.gfx.get(iid)
+            if g is None:
+                g = self.gfx[iid] = ItemGfx(self, iid)
+                self.addItem(g)
+            g.setZValue(z + 1)
+            if g.drag_geom is None:
+                g.rebuild()
+        if self.selected is not None and self.selected not in self.gfx:
+            self.select(None)
+        self.update()
+
+    def set_guides(self, guides):
+        if guides or self.guides:
+            self.guides = list(guides)
+            self.update()
+
+    def set_px_per_mm(self, v):
+        if abs(v - self.px_per_mm) > 1e-6:
+            self.px_per_mm = v
+            for g in self.gfx.values():
+                g.rebuild()
+
+    def select(self, item_id, emit=True):
+        if item_id == self.selected:
+            return
+        old, self.selected = self.selected, item_id
+        for iid in (old, item_id):
+            if iid in self.gfx:
+                self.gfx[iid].update()
+        if emit:
+            self.selection_changed.emit(item_id)
+
+    def describe(self, item, geom):
+        unit = self.doc.layout.display_unit
+        f = lambda v: f'{from_mm(v, unit):.4g}'
+        if len(geom) == 4:
+            x, y, w, h = geom
+            return (f'{item.name}: x={f(x)}, y={f(y)}, w={f(w)}, h={f(h)} {unit}   '
+                    f'(right={f(x + w)}, top={f(y + h)})')
+        return f'{item.name}: x={f(geom[0])}, y={f(geom[1])} {unit}'
+
+    # -- events -------------------------------------------------------------
+    def mousePressEvent(self, event):
+        views = self.views()
+        t = views[0].transform() if views else QtGui.QTransform()
+        under = self.itemAt(event.scenePos(), t)
+        if under is None or under is self.page:
+            self.select(None)
+        super().mousePressEvent(event)
+
+    def drawForeground(self, painter, rect):
+        # Dim everything outside the page: matplotlib clips it.
+        if self.ctx is None:
+            return
+        outside = QtGui.QPainterPath()
+        outside.addRect(rect.united(self.sceneRect()))
+        page = QtGui.QPainterPath()
+        page.addRect(self.page.rect())
+        painter.fillPath(outside.subtracted(page), QtGui.QColor(110, 110, 110, 90))
+        # Snap guides (model coordinates -> scene: Y = H - y).
+        if self.guides:
+            pen = QtGui.QPen(GUIDE_COLOR, 0, Qt.DashLine)
+            painter.setPen(pen)
+            sr = self.sceneRect()
+            H = self.doc.layout.height
+            for g in self.guides:
+                if g.axis == 'x':
+                    painter.drawLine(QtCore.QLineF(g.value, sr.top(), g.value, sr.bottom()))
+                else:
+                    painter.drawLine(QtCore.QLineF(sr.left(), H - g.value, sr.right(), H - g.value))
+
+
+class PreviewView(QtWidgets.QGraphicsView):
+    #: Mouse position in model mm (x, y from bottom left).
+    mouse_moved = Signal(float, float)
+    zoom_changed = Signal(float)
+    #: Files dropped on the preview: (paths, (x, y) drop point in model mm).
+    files_dropped = Signal(list, object)
+
+    def __init__(self, pscene, parent=None):
+        super().__init__(pscene, parent)
+        self.pscene = pscene
+        self.auto_fit = True
+        self.setRenderHints(QtGui.QPainter.Antialiasing | QtGui.QPainter.TextAntialiasing
+                            | QtGui.QPainter.SmoothPixmapTransform)
+        self.setViewportUpdateMode(QtWidgets.QGraphicsView.FullViewportUpdate)
+        self.setBackgroundBrush(QtGui.QColor(185, 185, 185))
+        self.setMouseTracking(True)
+        self.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorUnderMouse)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAcceptDrops(True)
+
+    # -- drag and drop of files ----------------------------------------------
+    # Handled here (not passed to the scene, which would refuse the drag).
+    @staticmethod
+    def _local_files(event):
+        md = event.mimeData()
+        if not md.hasUrls():
+            return []
+        return [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+
+    def dragEnterEvent(self, event):
+        if self._local_files(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self._local_files(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        files = [f for f in self._local_files(event) if os.path.isfile(f)]
+        if not files:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        p = self.mapToScene(event.pos())
+        self.files_dropped.emit(files, (p.x(), self.pscene.doc.layout.height - p.y()))
+
+    # -- zoom ---------------------------------------------------------------
+    def fit(self):
+        self.auto_fit = True
+        r = self.pscene.page.rect()
+        if r.isEmpty():
+            return
+        m = 0.08 * max(r.width(), r.height()) + 5
+        self.fitInView(r.adjusted(-m, -m, m, m), Qt.KeepAspectRatio)
+        self._zoomed()
+
+    def zoom(self, factor):
+        self.auto_fit = False
+        self.scale(factor, factor)
+        self._zoomed()
+
+    def set_actual_size(self):
+        """Zoom so that 1 mm on screen is 1 mm on the page (approximately)."""
+        self.auto_fit = False
+        px_per_mm = self.logicalDpiX() / 25.4
+        self.setTransform(QtGui.QTransform.fromScale(px_per_mm, px_per_mm))
+        self._zoomed()
+
+    def _zoomed(self):
+        s = self.transform().m11()
+        self.pscene.set_px_per_mm(s)
+        self.zoom_changed.emit(s)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.auto_fit:
+            self.fit()
+
+    def wheelEvent(self, event):
+        if event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier):
+            d = event.angleDelta().y()
+            if d:
+                self.zoom(1.15 ** (d / 120))
+            event.accept()
+        else:
+            super().wheelEvent(event)
+
+    def mouseMoveEvent(self, event):
+        p = self.mapToScene(event.pos())
+        self.mouse_moved.emit(p.x(), self.pscene.doc.layout.height - p.y())
+        super().mouseMoveEvent(event)
+
+    def keyPressEvent(self, event):
+        sel = self.pscene.selected
+        doc = self.pscene.doc
+        key = event.key()
+        if sel is not None and key in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
+            unit = doc.layout.display_unit
+            small, big = NUDGE.get(unit, (0.1, 1.0))
+            step = to_mm(big if event.modifiers() & Qt.ShiftModifier else small, unit)
+            dx = {Qt.Key_Left: -step, Qt.Key_Right: step}.get(key, 0.0)
+            dy = {Qt.Key_Down: -step, Qt.Key_Up: step}.get(key, 0.0)
+
+            def fn(layout):
+                it = layout.get(sel)
+                it.x += dx
+                it.y += dy
+            item = doc.layout.get(sel)
+            doc.edit(f'Nudge {item.name}', fn, merge_key=f'nudge.{sel}')
+            g = self.pscene.gfx.get(sel)
+            if g is not None:
+                self.pscene.status.emit(self.pscene.describe(doc.layout.get(sel), g.geom()))
+            event.accept()
+            return
+        if sel is not None and key in (Qt.Key_Delete, Qt.Key_Backspace):
+            item = doc.layout.get(sel)
+            doc.edit(f'Delete {item.name}', lambda layout: layout.remove(sel))
+            event.accept()
+            return
+        super().keyPressEvent(event)

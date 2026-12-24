@@ -1,0 +1,13 @@
+{
+  "name": "Nature",
+  "notes": "Widths and max. height (170 mm) from Nature's final-submission guide. Text 5-7 pt, sans-serif; panel labels bold lowercase. Check the current guidelines before submission.",
+  "widths": {"single column": 89, "1.5 column (min)": 120, "1.5 column (max)": 136, "double column": 183},
+  "default_width": "single column",
+  "max_height": 170,
+  "style": {
+    "font_family": "sans-serif",
+    "font_names": "Arial, Helvetica, DejaVu Sans",
+    "font_size": 7, "label_size": 7, "tick_label_size": 6, "title_size": 7, "legend_size": 6,
+    "panel_label_size": 8, "panel_label_weight": "bold", "panel_label_format": "a"
+  }
+}

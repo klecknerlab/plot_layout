@@ -1,0 +1,13 @@
+{
+  "name": "APS (Physical Review)",
+  "notes": "Widths match the REVTeX column (3.375 in) and text width (7.0 in); not verified against an official APS figure guide. Smallest capitals should be at least 2 mm tall.",
+  "widths": {"single column": 85.7, "double column": 177.8},
+  "default_width": "single column",
+  "style": {
+    "font_family": "sans-serif",
+    "font_names": "Arial, Helvetica, DejaVu Sans",
+    "mathtext_fontset": "dejavusans",
+    "font_size": 8, "label_size": 8, "tick_label_size": 7, "title_size": 8, "legend_size": 7,
+    "panel_label_size": 8, "panel_label_weight": "normal", "panel_label_format": "(a)"
+  }
+}

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plot_layout"
+version = "0.1.0"
+description = "Lay out publication figures in physical units, then draw on them with matplotlib"
+readme = "README.md"
+license = {file = "LICENSE"}
+requires-python = ">=3.9"
+dependencies = ["matplotlib>=3.5", "numpy", "pillow"]
+
+[project.optional-dependencies]
+gui = ["PyQt5>=5.12"]
+pdf = ["pymupdf"]
+all = ["PyQt5>=5.12", "pymupdf"]
+test = ["pytest"]
+
+[project.scripts]
+plot-layout = "plot_layout.gui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["plot_layout*"]
+
+[tool.setuptools.package-data]
+"plot_layout.presets" = ["*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
