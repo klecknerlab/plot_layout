@@ -16,7 +16,8 @@ user uncomments and edits the lines they need.  No Qt, no matplotlib here.
 
 import os
 
-from .model import Layout, AxesItem, ColorbarItem, TextItem, ImageItem, PdfItem
+from .model import (Layout, AxesItem, ColorbarItem, TextItem, ImageItem, PdfItem, ShapeItem,
+                    LineItem)
 from .units import from_mm
 
 RULE = 76
@@ -211,11 +212,21 @@ def make_template(layout, layout_path=None, script_path=None, notebook=False):
             lines.append(_header(desc))
             if isinstance(item, PdfItem):
                 lines.append("# Placed by the layout.  fl.savefig('....pdf') inserts it as vector graphics;")
-                lines.append('# other formats (and the screen) show a raster copy.')
+                lines.append('# other formats (and the screen) show a raster copy.  You can draw on top of it:')
             else:
                 lines.append('# Placed by the layout; nothing to do.  You can draw on top of it:')
-                lines.append(f"# fl[{item.name!r}].annotate('feature', xy=(0.5, 0.5), xytext=(0.7, 0.8),")
-                lines.append("#     arrowprops=dict(arrowstyle='->'))   # coordinates 0-1 across the image")
+            lines.append(f"# fl[{item.name!r}].annotate('feature', xy=(0.5, 0.5), xytext=(0.7, 0.8),")
+            lines.append(f"#     arrowprops=dict(arrowstyle='->'))   # coordinates 0-1 across the {kind}")
+        elif isinstance(item, ShapeItem):
+            lines.append(_header(f'{item.name}: {item.kind}'))
+            patch = 'Circle' if item.kind == 'circle' else 'Polygon'
+            lines.append(f'# Drawn by the layout, above all axes.  It is a matplotlib {patch}:')
+            lines.append(f"# fl.shapes[{item.name!r}].set_facecolor('C0')")
+        elif isinstance(item, LineItem):
+            n = len(item.segments)
+            lines.append(_header(f'{item.name}: {n} line{"s" if n != 1 else ""}'))
+            lines.append('# Drawn by the layout, above all axes.  It is a matplotlib LineCollection:')
+            lines.append(f"# fl.lines[{item.name!r}].set_color('C0')")
         elif isinstance(item, TextItem):
             has_text = True
             lines.append(_header(f'{item.name}: text'))
@@ -228,9 +239,10 @@ def make_template(layout, layout_path=None, script_path=None, notebook=False):
     if labelled:
         first = labelled[0]
         lines.append('# Panel labels are set in the layout; to change one here:')
-        lines.append(f"# fl.panel_label({first.name!r}).set_text('A')")
-    lines.append('# Text at a position in mm from the bottom left of the figure:')
-    lines.append(f"# fl.fig.text(10 / {layout.width:g}, 10 / {layout.height:g}, 'note')")
+        lines.append(f"# fl.panel_label({first.name!r}).set_text('*A*')    # *italic*, **bold**")
+    lines.append('# Text at a position in mm from the bottom left of the figure (*italic* and')
+    lines.append('# **bold** work here and in text items and panel labels):')
+    lines.append("# fl.text(10, 10, '**note:** *see text*')")
     if not has_text:
         lines.append('# (Or add a text item in the layout editor.)')
 

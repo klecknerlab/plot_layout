@@ -5,6 +5,7 @@ import io
 import os
 
 from .qt import QtGui
+from . import macpasteboard
 from ..model import PdfItem
 from .. import mpl as plmpl
 from ..units import MM_PER_UNIT, PT
@@ -154,3 +155,91 @@ class MediaCache:
             self._cache.clear()
         self._cache[key] = img
         return img
+
+
+# ---------------------------------------------------------------------------
+# Drops and paste
+# ---------------------------------------------------------------------------
+# Apps such as LaTeXiT, Preview or a browser drag (or copy) the PDF or image
+# itself instead of a file.  It is written to a temporary file, inserted like
+# a file (and so embedded), and the item's path is then cleared
+# (see is_pasted_file).
+
+_paste_dir = None
+
+
+def _paste_path(ext):
+    global _paste_dir
+    import tempfile
+    if _paste_dir is None or not os.path.isdir(_paste_dir):
+        _paste_dir = tempfile.mkdtemp(prefix='plot_layout_paste_')
+    n = len(os.listdir(_paste_dir)) + 1
+    return os.path.join(_paste_dir, f'pasted-{n}.{ext}')
+
+
+def is_pasted_file(path):
+    """True for the temporary files written by :func:`mime_media_files`."""
+    return _paste_dir is not None and os.path.dirname(os.path.abspath(path)) == _paste_dir
+
+
+def _local_files(md):
+    if not md.hasUrls():
+        return []
+    return [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
+
+
+def _pdf_formats(md):
+    return [f for f in md.formats() if 'pdf' in f.lower()]
+
+
+def mime_has_media(md, pasteboard=None):
+    """Quick check (for drag enter/move): files, PDF data or an image.
+
+    ``pasteboard`` (``macpasteboard.DRAG`` or ``GENERAL``) also looks at the
+    macOS pasteboard, for PDF data Qt 5 does not convert (LaTeXiT).
+    """
+    if _local_files(md) or _pdf_formats(md) or md.hasImage():
+        return True
+    return bool(pasteboard and macpasteboard.active() and macpasteboard.has_pdf(pasteboard))
+
+
+def _write(data, ext):
+    path = _paste_path(ext)
+    with open(path, 'wb') as f:
+        f.write(data)
+    return path
+
+
+def mime_media_files(md, pasteboard=None):
+    """Paths to insert from a drop or the clipboard (``[]`` if there is nothing).
+
+    Local files are used as they are.  Otherwise PDF data is preferred over an
+    image (LaTeXiT offers both, the image being a raster copy).  See
+    :func:`mime_has_media` for ``pasteboard``.
+    """
+    files = [f for f in _local_files(md) if os.path.isfile(f)]
+    if files:
+        return files
+    for fmt in _pdf_formats(md) + [f for f in md.formats() if f not in _pdf_formats(md)]:
+        data = bytes(md.data(fmt))
+        if data.startswith(b'%PDF'):
+            return [_write(data, 'pdf')]
+    if pasteboard and macpasteboard.active():
+        data = macpasteboard.pdf_data(pasteboard)
+        if data:
+            return [_write(data, 'pdf')]
+    if md.hasImage():
+        img = md.imageData()
+        if isinstance(img, QtGui.QImage) and not img.isNull():
+            path = _paste_path('png')
+            if img.save(path, 'PNG'):    # keeps the image's DPI, i.e. its size
+                return [path]
+    return []
+
+
+def describe_formats(md, pasteboard=None):
+    """What a drop or the clipboard offers, for error messages."""
+    out = list(md.formats()) if md is not None else []
+    if pasteboard and macpasteboard.active():
+        out += [t for t in macpasteboard.types(pasteboard) if t not in out]
+    return ', '.join(out)

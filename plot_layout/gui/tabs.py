@@ -1,12 +1,13 @@
 """Builders for the settings tabs (figure tab and one tab per item)."""
 
 import base64
+import math
 import os
 
-from .qt import QtWidgets
+from .qt import QtCore, QtWidgets
 from .fields import Form, ComboBox
 from .. import model as M
-from ..units import DISPLAY_UNITS, from_mm
+from ..units import DISPLAY_UNITS, from_mm, to_mm
 from ..presets import apply_preset
 from . import media
 
@@ -108,7 +109,24 @@ def figure_tab(doc, presets):
     S('add_text', 'font_names', 'Preferred fonts',
       tip='Comma-separated font names, tried in order; the first one installed is used')
     f.add_custom('Resolved font', _ResolvedFont(doc), refresh=None)
-    S('add_choice', 'mathtext_fontset', 'Math font', choices=list(M.MATHTEXT_FONTSETS))
+    S('add_choice', 'mathtext_fontset', 'Math font', choices=list(M.MATHTEXT_FONTSETS),
+      tip="Font for $math$ (not used with LaTeX, where math is in the LaTeX math font)")
+    def set_usetex(layout, view, value):
+        view.usetex = value
+        if value:
+            from ..mpl import missing_latex_tools
+            missing = missing_latex_tools()
+            if missing:   # after the edit, so the status bar keeps it
+                msg = f"Use LaTeX: {', '.join(missing)} not found on PATH, so rendering will fail"
+                QtCore.QTimer.singleShot(0, lambda: doc.message.emit(msg))
+
+    S('add_bool', 'usetex', 'Use LaTeX', setter=set_usetex,
+      tip='Typeset all text with LaTeX (matplotlib\'s text.usetex): \\vec, amsmath, '
+          'packages, ...  Needs LaTeX installed.  The preview only approximates it; '
+          'use the render window to see the real output.')
+    S('add_text', 'latex_preamble', 'LaTeX preamble', multiline=True,
+      tip='LaTeX preamble used with "Use LaTeX" (text.latex.preamble), e.g. '
+          '\\usepackage{amsmath} or \\usepackage[helvet]{sfmath} for sans-serif math')
     S('add_float', 'font_size', 'Text size')
     S('add_float', 'label_size', 'Axis label size')
     S('add_float', 'tick_label_size', 'Tick label size')
@@ -182,16 +200,22 @@ class _ResolvedFont(QtWidgets.QLabel):
 
     def update_font(self):
         s = self.doc.layout.style
-        key = (s.font_family, s.font_names)
+        key = (s.font_family, s.font_names, s.usetex)
         if key == self._key:
             return
         self._key = key
         try:
             from matplotlib import font_manager as fm
-            from ..mpl import resolve_font_files
+            from ..mpl import resolve_font_files, tex_font_name
             path, _ = resolve_font_files(s)
             name = fm.FontProperties(fname=path).get_name()
-            self.setText(f'{name} ({os.path.basename(path)})')
+            if s.usetex:
+                tex = tex_font_name(s)
+                if tex in ('serif', 'sans-serif', 'monospace', 'cursive'):
+                    tex = f'Computer Modern ({tex})'
+                self.setText(f'LaTeX: {tex}; preview: {name}')
+            else:
+                self.setText(f'{name} ({os.path.basename(path)})')
             self.setToolTip(path)
         except Exception as e:
             self.setText(f'could not resolve: {e}'.splitlines()[0])
@@ -243,7 +267,7 @@ def _panel_label_fields(f):
     f.add_bool('panel_label', 'Show')
     f.add_text('panel_label_text', 'Text',
                placeholder=lambda layout, obj: f'auto: {layout.panel_labels().get(obj.id, "")}',
-               tip='Leave empty for automatic lettering (in tab order)')
+               tip='Leave empty for automatic lettering (in tab order); *italic* and **bold** work')
     f.add_choice('panel_label_corner', 'Corner', [''] + list(M.CORNERS),
                  display=lambda v: v or 'figure default')
     f.add_optional_length('panel_label_dx', 'Offset x',
@@ -341,13 +365,199 @@ def text_tab(doc, item_id):
     f = Form(doc, lambda layout: layout.get(item_id), item_id)
     _common(f)
     f.section('Text')
-    f.add_text('text', 'Text', multiline=True, tip='Mathtext ($...$) is allowed; Ctrl+Enter to apply')
+    f.add_text('text', 'Text', multiline=True,
+               tip='*italic*, **bold**, ***both*** and mathtext ($...$) are allowed '
+                   '(\\* for a star); Ctrl+Enter to apply')
     f.add_optional_float('size', 'Size', placeholder=lambda layout, obj: f'default {layout.style.font_size:g}')
     f.add_choice('weight', 'Weight', M.WEIGHTS)
-    f.add_text('color', 'Color', tip='Any matplotlib color, e.g. black, 0.5, #1f77b4, C0')
+    f.add_color('color', 'Colour')
     f.add_choice('ha', 'Horizontal align', M.H_ALIGNS)
     f.add_choice('va', 'Vertical align', M.V_ALIGNS)
     f.add_float('rotation', 'Rotation', suffix='°', minimum=-360, maximum=360, step=15, decimals=1)
+    return _scroll(f)
+
+
+_POINT_LABELS = {'arrow': ('Start', 'Tip'), 'box': ('Corner', 'Opposite corner'),
+                 'circle': ('Diameter from', 'Diameter to'), 'star': ('Diameter from', 'Diameter to')}
+
+
+def shape_tab(doc, item_id):
+    f = Form(doc, lambda layout: layout.get(item_id), item_id)
+    _common(f, with_box=False)
+    f.add_choice('kind', 'Type', M.SHAPE_KINDS, tip='Keeps the two points; only the shape changes')
+
+    f.section('Points (from bottom left)')
+
+    def keep_second(attr):
+        # Moving the first point keeps the second one where it is.
+        def setter(layout, obj, v):
+            p2 = (obj.x2, obj.y2)
+            setattr(obj, attr, v)
+            obj.x2, obj.y2 = p2
+        return setter
+    point_edits = [f.add_length('x', 'x', setter=keep_second('x')),
+                   f.add_length('y', 'y', setter=keep_second('y')),
+                   f.add_length('x2', 'x'), f.add_length('y2', 'y')]
+
+    def refresh_point_labels(obj):
+        first, second = _POINT_LABELS.get(obj.kind, ('Point 1', 'Point 2'))
+        for w, text in zip(point_edits, (f'{first} x', f'{first} y', f'{second} x', f'{second} y')):
+            lab = w.parentWidget().layout().labelForField(w)
+            if lab is not None:
+                lab.setText(text)
+    f.on_refresh(refresh_point_labels)
+
+    info = QtWidgets.QLabel()
+    info.setStyleSheet('color: #555;')
+
+    def refresh_info(obj):
+        lay = doc.layout
+        if obj.kind == 'box':
+            info.setText(f'{_fmt_len(lay, abs(obj.dx))} × {_fmt_len(lay, abs(obj.dy))}')
+        elif obj.kind == 'arrow':
+            info.setText(f'length {_fmt_len(lay, math.hypot(obj.dx, obj.dy))}, '
+                         f'{math.degrees(math.atan2(obj.dy, obj.dx)):.1f}°')
+        else:
+            info.setText(f'diameter {_fmt_len(lay, math.hypot(obj.dx, obj.dy))}')
+    f.add_custom('Size', info, refresh=refresh_info)
+
+    def reverse(layout, obj):
+        obj.x, obj.y, obj.dx, obj.dy = obj.x2, obj.y2, -obj.dx, -obj.dy
+    rev = QtWidgets.QPushButton('Reverse direction')
+    rev.setObjectName('reverse_arrow')
+    rev.clicked.connect(lambda: _guarded(doc, 'Reverse arrow',
+                                         lambda layout: reverse(layout, layout.get(item_id))))
+    f.add_custom(None, rev, refresh=lambda obj: rev.setVisible(obj.kind == 'arrow'))
+    hint = QtWidgets.QLabel('In the preview, drag a point to move it (Shift: steps of 45°), '
+                            'or the body to move the whole shape.')
+    hint.setWordWrap(True)
+    hint.setStyleSheet('color: #555; font-size: 11px;')
+    f.add_custom(None, hint)
+
+    # Settings of one type only, in sections that are hidden for the others.
+    arrow_box = f.section('Arrow')
+    f.add_length('width', 'Shaft width', minimum=0.0)
+    f.add_length('head_width', 'Head width', minimum=0.0,
+                 tip='Total width of the head (never narrower than the shaft)')
+    f.add_length('head_length', 'Head length', minimum=0.0)
+    f.add_bool('double_headed', 'Head at both ends')
+    star_box = f.section('Star')
+    f.add_int('star_points', 'Points', minimum=3, maximum=50)
+
+    f.section('Fill and outline')
+
+    def set_fill(layout, obj, v):
+        obj.fill = v
+        if not v and obj.edge_width <= 0:
+            # Outline only: make sure there is an outline, in the shape's colour.
+            obj.edge_width, obj.edge_color = 1.0, obj.color
+    f.add_bool('fill', 'Fill', setter=set_fill, tip='Untick for an outline only')
+    f.add_color('color', 'Fill colour')
+    f.add_float('alpha', 'Opacity', suffix='', minimum=0.0, maximum=1.0, step=0.1)
+    f.add_color('edge_color', 'Outline colour', allow_none=True)
+    f.add_float('edge_width', 'Outline width', step=0.25, tip='0 for no outline')
+
+    def refresh_sections(obj):
+        arrow_box.setVisible(obj.kind == 'arrow')
+        star_box.setVisible(obj.kind == 'star')
+    f.on_refresh(refresh_sections)
+    return _scroll(f)
+
+
+class SegmentTable(QtWidgets.QTableWidget):
+    """The segments of a line item, one row each, in the display unit."""
+
+    def __init__(self, doc, item_id):
+        super().__init__(0, 4)
+        self.doc, self.item_id = doc, item_id
+        self.setObjectName('segments')
+        self.verticalHeader().setVisible(False)
+        self.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        self.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.setMinimumHeight(120)
+        self.itemChanged.connect(self._changed)
+        self._filling = False
+
+    def refresh(self, obj):
+        unit = self.doc.layout.display_unit
+        self._filling = True
+        try:
+            self.setHorizontalHeaderLabels([f'x1 ({unit})', f'y1 ({unit})', f'x2 ({unit})', f'y2 ({unit})'])
+            self.setRowCount(len(obj.segments))
+            for r, seg in enumerate(obj.segments):
+                for c, v in enumerate(seg):
+                    cell = self.item(r, c)
+                    text = f'{from_mm(v, unit):.4g}'
+                    if cell is None:
+                        self.setItem(r, c, QtWidgets.QTableWidgetItem(text))
+                    elif cell.text() != text:
+                        cell.setText(text)
+        finally:
+            self._filling = False
+
+    def _changed(self, cell):
+        if self._filling:
+            return
+        r, c = cell.row(), cell.column()
+        unit = self.doc.layout.display_unit
+        try:
+            v = to_mm(float(cell.text().strip().replace('−', '-')), unit)
+        except ValueError:
+            self.doc.message.emit(f'Lines: {cell.text()!r} is not a number')
+            self.doc.changed.emit()
+            return
+
+        def fn(layout):
+            layout.get(self.item_id).segments[r][c] = v
+        self.doc.edit('Change line', fn)
+
+
+def lines_tab(doc, item_id):
+    f = Form(doc, lambda layout: layout.get(item_id), item_id)
+    _common(f, with_box=False)
+
+    f.section('Lines (from bottom left)')
+    table = SegmentTable(doc, item_id)
+    f.add_custom(None, table, refresh=table.refresh)
+    buttons = QtWidgets.QWidget()
+    h = QtWidgets.QHBoxLayout(buttons)
+    h.setContentsMargins(0, 0, 0, 0)
+    add = QtWidgets.QPushButton('Add line')
+    add.setObjectName('add_line')
+    remove = QtWidgets.QPushButton('Remove line')
+    remove.setObjectName('remove_line')
+    h.addWidget(add)
+    h.addWidget(remove)
+
+    def add_line(layout):
+        obj = layout.get(item_id)
+        # A copy of the last line, a little lower.
+        x1, y1, x2, y2 = obj.segments[-1] if obj.segments else (20.0, 20.0, 40.0, 20.0)
+        obj.segments.append([x1, y1 - 3.0, x2, y2 - 3.0])
+
+    def remove_line(layout):
+        obj = layout.get(item_id)
+        rows = sorted({i.row() for i in table.selectedIndexes()}) or [len(obj.segments) - 1]
+        if len(rows) >= len(obj.segments):
+            raise ValueError('a lines item needs at least one line (delete the item instead)')
+        obj.segments = [s for i, s in enumerate(obj.segments) if i not in rows]
+
+    add.clicked.connect(lambda: _guarded(doc, 'Add line', add_line))
+    remove.clicked.connect(lambda: _guarded(doc, 'Remove line', remove_line))
+    f.add_custom(None, buttons,
+                 refresh=lambda obj: remove.setEnabled(len(obj.segments) > 1))
+    hint = QtWidgets.QLabel('In the preview, drag an end to move it (Shift: steps of 45°), '
+                            'or a line to move them all. Remove deletes the selected rows '
+                            '(or the last line).')
+    hint.setWordWrap(True)
+    hint.setStyleSheet('color: #555; font-size: 11px;')
+    f.add_custom(None, hint)
+
+    f.section('Style (all lines)')
+    f.add_color('color', 'Colour')
+    f.add_float('width', 'Width', step=0.25)
+    f.add_choice('style', 'Style', M.LINE_STYLES)
+    f.add_float('alpha', 'Opacity', suffix='', minimum=0.0, maximum=1.0, step=0.1)
     return _scroll(f)
 
 
@@ -509,6 +719,10 @@ def item_tab(doc, item):
         return colorbar_tab(doc, item.id)
     if isinstance(item, M.TextItem):
         return text_tab(doc, item.id)
+    if isinstance(item, M.ShapeItem):
+        return shape_tab(doc, item.id)
+    if isinstance(item, M.LineItem):
+        return lines_tab(doc, item.id)
     if isinstance(item, M.PdfItem):
         return image_tab(doc, item.id, is_pdf=True)
     if isinstance(item, M.ImageItem):

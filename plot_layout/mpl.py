@@ -29,7 +29,9 @@ from contextlib import contextmanager
 
 import matplotlib as mpl
 
-from .model import Layout, AxesItem, ColorbarItem, TextItem, ImageItem, PdfItem
+from .model import (Layout, AxesItem, ColorbarItem, TextItem, ImageItem, PdfItem, ShapeItem,
+                    LineItem)
+from .richtext import RichText, add_rich_text  # noqa: F401  (RichText is public)
 from .units import MM_PER_UNIT
 
 MM_PER_IN = MM_PER_UNIT['in']
@@ -52,6 +54,9 @@ def style_rcparams(style):
         names = s.font_name_list()
         rc[key] = names + [n for n in default if n not in names]
     rc['mathtext.fontset'] = s.mathtext_fontset
+    rc['text.usetex'] = bool(s.usetex)
+    if s.usetex:
+        rc['text.latex.preamble'] = s.latex_preamble or ''
 
     rc['font.size'] = s.font_size
     rc['axes.labelsize'] = s.label_size
@@ -88,18 +93,77 @@ def style_rcparams(style):
     return rc
 
 
-def resolve_font_files(style):
-    """Font files matplotlib will use for ``style``: ``(regular_path, bold_path)``."""
+def resolve_font_files(style, italic=False):
+    """Font files matplotlib will use for ``style``: ``(regular_path, bold_path)``.
+
+    With ``italic=True``, the italic and bold italic files instead (which may
+    be the upright ones, if the font has no italic).  With ``style.usetex``,
+    LaTeX draws the text: these are then the closest installed fonts to the
+    one it uses (see :func:`tex_font_name`), for the preview.
+    """
     from matplotlib import font_manager as fm
     rc = {k: v for k, v in style_rcparams(style).items() if k.startswith('font.')}
     with mpl.rc_context(rc):
+        if style.usetex:
+            family = _TEX_PREVIEW_FONTS.get(tex_font_name(style), ['cmr10'])
+        else:
+            family = rc['font.family']
         # A list, not a bare string: a lone string is parsed as a fontconfig pattern.
-        family = rc['font.family']
-        prop = fm.FontProperties(family=[family] if isinstance(family, str) else list(family))
+        prop = fm.FontProperties(family=[family] if isinstance(family, str) else list(family),
+                                 style='italic' if italic else 'normal')
         regular = fm.findfont(prop)
         prop.set_weight('bold')
         bold = fm.findfont(prop)
     return regular, bold
+
+
+#: Installed fonts that look like the LaTeX fonts matplotlib's usetex can use.
+_TEX_PREVIEW_FONTS = {
+    'times': ['Times New Roman', 'Times', 'Nimbus Roman', 'TeX Gyre Termes', 'STIXGeneral'],
+    'palatino': ['Palatino', 'Palatino Linotype', 'TeX Gyre Pagella', 'URW Palladio L'],
+    'new century schoolbook': ['New Century Schoolbook', 'Century Schoolbook', 'TeX Gyre Schola'],
+    'bookman': ['Bookman', 'Bookman Old Style', 'TeX Gyre Bonum', 'URW Bookman'],
+    'charter': ['Charter', 'Bitstream Charter', 'XCharter'],
+    'zapf chancery': ['Zapf Chancery', 'Apple Chancery', 'TeX Gyre Chorus'],
+    'cursive': ['Zapf Chancery', 'Apple Chancery', 'TeX Gyre Chorus'],
+    'helvetica': ['Helvetica', 'Arial', 'Nimbus Sans', 'TeX Gyre Heros', 'Liberation Sans'],
+    'avant garde': ['Avant Garde', 'TeX Gyre Adventor', 'URW Gothic'],
+    'courier': ['Courier', 'Courier New', 'Nimbus Mono PS', 'TeX Gyre Cursor'],
+    # Computer Modern: matplotlib ships these.
+    'serif': ['cmr10'], 'computer modern roman': ['cmr10'],
+    'sans-serif': ['cmss10'], 'computer modern sans serif': ['cmss10'],
+    'monospace': ['cmtt10'], 'computer modern typewriter': ['cmtt10'],
+}
+
+
+def tex_font_name(style):
+    """The font LaTeX will typeset text in with ``usetex``, as matplotlib picks it.
+
+    A key of ``matplotlib.texmanager.TexManager._font_preambles``, such as
+    ``'helvetica'`` or ``'times'``: the first font named in the family's
+    rcParams list that LaTeX knows, else the generic family itself, which
+    means Computer Modern.
+    """
+    from matplotlib.texmanager import TexManager
+    known = TexManager._font_preambles
+    family = style.font_family.lower()
+    if family not in ('serif', 'sans-serif', 'monospace', 'cursive'):
+        family = 'serif'      # what TexManager falls back to
+    key = 'font.' + family
+    for name in style_rcparams(style).get(key, mpl.rcParamsDefault[key]):
+        if name.lower() in known:
+            return name.lower()
+    return family
+
+
+def missing_latex_tools(raster=True):
+    """Programs that matplotlib's usetex needs but that are not on PATH.
+
+    ``latex`` always; ``dvipng`` for raster output (PNG, the render dialog).
+    """
+    import shutil
+    need = ['latex'] + (['dvipng'] if raster else [])
+    return [p for p in need if shutil.which(p) is None]
 
 
 def apply_style(layout):
@@ -131,14 +195,20 @@ class FigureLayout:
         layout order.
     texts : dict
         ``{name: Text}`` for the text items.
+    shapes : dict
+        ``{name: Patch}`` for the shape items (arrows, boxes, circles, stars).
+    lines : dict
+        ``{name: LineCollection}`` for the line items.
     layout : plot_layout.model.Layout
     """
 
-    def __init__(self, layout, fig, axes, base_dir=None, texts=None):
+    def __init__(self, layout, fig, axes, base_dir=None, texts=None, shapes=None, lines=None):
         self.layout = layout
         self.fig = fig
         self.axes = axes
         self.texts = texts or {}
+        self.shapes = shapes or {}
+        self.lines = lines or {}
         self.base_dir = base_dir
 
     # -- access -------------------------------------------------------------
@@ -204,6 +274,15 @@ class FigureLayout:
             mappable = find_mappable(mappable)
         return colorbar(mappable, cax, **kwargs)
 
+    def text(self, x, y, s, **kwargs):
+        """Add text at ``(x, y)`` mm from the bottom left of the figure.
+
+        ``*italic*`` and ``**bold**`` work as in the layout's text items.
+        Keyword arguments go to matplotlib's Text (``ha``, ``va``,
+        ``fontsize``, ``color``, ...).  Returns the Text.
+        """
+        return add_rich_text(self.fig, x / self.layout.width, y / self.layout.height, s, **kwargs)
+
     def panel_label(self, name):
         """The panel label Text artist of an item, or None."""
         return panel_label(self.axes[name])
@@ -217,6 +296,11 @@ class FigureLayout:
 
         Accepts the same arguments as ``Figure.savefig``, except
         ``bbox_inches`` (the layout defines the figure size).
+
+        In PDF output the pages are stacked like on screen: the other axes
+        below, then the PDF pages, then what is drawn in the PDF items' own
+        axes and the figure-level artists (text, shapes, lines, panel labels,
+        ``fig.legend``) on top.
         """
         if kwargs.get('bbox_inches') not in (None, 'standard'):
             raise ValueError("plot_layout: bbox_inches would change the figure size "
@@ -232,21 +316,28 @@ class FigureLayout:
             return self.fig.savefig(fname, **kwargs)
 
         pymupdf = _import_pymupdf()
-        # Hide the raster stand-ins, let matplotlib write everything else.
-        hidden = []
-        for item in pdf_items:
-            ax = self.axes.get(item.name)
-            for art in ax.get_images() if ax is not None else []:
-                if art.get_visible():
-                    art.set_visible(False)
-                    hidden.append(art)
-        try:
-            buf = io.BytesIO()
-            kwargs['format'] = 'pdf'
-            self.fig.savefig(buf, **kwargs)
-        finally:
-            for art in hidden:
-                art.set_visible(True)
+        fig = self.fig
+        kwargs['format'] = 'pdf'
+        pdf_axes = [self.axes[i.name] for i in pdf_items if i.name in self.axes]
+        rasters = [im for ax in pdf_axes for im in ax.get_images()]
+        top = [a for a in (fig.artists + fig.patches + fig.lines + fig.texts + fig.images
+                           + fig.legends) if a.get_visible()]
+        drawn_on_pdfs = any(a.get_visible() and a not in rasters
+                            for ax in pdf_axes for a in _content(ax))
+
+        # Below the PDF pages: everything else (the PDF items' axes are hidden).
+        buf = io.BytesIO()
+        with _hidden(pdf_axes + top):
+            fig.savefig(buf, **kwargs)
+        # Above them, on a transparent page: figure-level artists, and whatever
+        # was drawn in the PDF items' axes (without the raster stand-ins).
+        top_pdf = None
+        if top or drawn_on_pdfs:
+            buf2 = io.BytesIO()
+            others = [ax for ax in fig.axes if not any(ax is a for a in pdf_axes)]
+            with _hidden(others + rasters + [fig.patch]):
+                fig.savefig(buf2, **dict(kwargs, transparent=True))
+            top_pdf = pymupdf.open(stream=buf2.getvalue(), filetype='pdf')
 
         out = pymupdf.open(stream=buf.getvalue(), filetype='pdf')
         page = out[0]
@@ -262,6 +353,9 @@ class FigureLayout:
             pno = min(max(int(item.page), 0), src.page_count - 1)
             page.show_pdf_page(rect, src, pno, keep_proportion=False)
             src.close()
+        if top_pdf is not None:
+            page.show_pdf_page(page.rect, top_pdf, 0, keep_proportion=False)
+            top_pdf.close()
 
         data = out.tobytes(garbage=3, deflate=True)
         out.close()
@@ -318,6 +412,9 @@ def build_figure(layout, base_dir=None, apply_style=True, fig=None):
     labels = layout.panel_labels()
     axes = {}
     texts = {}
+    shapes = {}
+    lines = {}
+    mm = None
 
     def rect(item):
         return [item.x / W, item.y / H, item.w / W, item.h / H]
@@ -373,19 +470,28 @@ def build_figure(layout, base_dir=None, apply_style=True, fig=None):
                 ax.set_ylim(0, 1)
 
         elif isinstance(item, TextItem):
-            texts[item.name] = fig.text(
-                item.x / W, item.y / H, item.text,
+            texts[item.name] = add_rich_text(
+                fig, item.x / W, item.y / H, item.text,
                 fontsize=item.size if item.size else style.font_size,
                 ha=item.ha, va=item.va, rotation=item.rotation,
                 rotation_mode='anchor', fontweight=item.weight, color=item.color)
+            continue
+        elif isinstance(item, (ShapeItem, LineItem)):
+            if mm is None:
+                from matplotlib.transforms import Affine2D
+                mm = Affine2D().scale(1 / MM_PER_IN) + fig.dpi_scale_trans
+            if isinstance(item, ShapeItem):
+                shapes[item.name] = fig.add_artist(shape_patch(item, mm))
+            else:
+                lines[item.name] = fig.add_artist(line_collection(item, mm))
             continue
         else:
             continue
 
         if item.id in labels:
             lx, ly = layout.panel_label_anchor(item)
-            info['panel_label'] = fig.text(
-                lx / W, ly / H, labels[item.id], ha='left', va='top',
+            info['panel_label'] = add_rich_text(
+                fig, lx / W, ly / H, labels[item.id], ha='left', va='top',
                 fontsize=style.panel_label_size, fontweight=style.panel_label_weight)
 
         ax._plot_layout = info
@@ -400,7 +506,36 @@ def build_figure(layout, base_dir=None, apply_style=True, fig=None):
             if item.sharey and item.sharey in axes and item.sharey != item.name:
                 ax.sharey(axes[item.sharey])
 
-    return FigureLayout(layout, fig, axes, base_dir, texts)
+    return FigureLayout(layout, fig, axes, base_dir, texts, shapes, lines)
+
+
+#: zorder of shapes and lines: above axes (0), below text (3).  Shapes and
+#: lines share it, so among them the layout order is the drawing order.
+DRAWING_ZORDER = 1.5
+
+
+def shape_patch(item, transform):
+    """A matplotlib patch for a :class:`ShapeItem`; ``transform`` maps mm."""
+    from matplotlib.patches import Polygon, Circle
+    kind, *geom = item.outline()
+    lw = item.edge_width
+    kw = dict(transform=transform, facecolor=item.color if item.fill else 'none',
+              edgecolor=item.edge_color if lw > 0 else 'none', linewidth=lw,
+              alpha=item.alpha if item.alpha < 1 else None,   # else keep the colour's own
+              joinstyle='miter', label=item.name, zorder=DRAWING_ZORDER)
+    if kind == 'circle':
+        return Circle(geom[0], geom[1], **kw)
+    return Polygon(geom[0] or [(item.x, item.y)] * 3, closed=True, **kw)
+
+
+def line_collection(item, transform):
+    """A matplotlib LineCollection for a :class:`LineItem`; ``transform`` maps mm."""
+    from matplotlib.collections import LineCollection
+    segs = [[(s[0], s[1]), (s[2], s[3])] for s in item.segments]
+    return LineCollection(segs, transform=transform, colors=item.color, linewidths=item.width,
+                          linestyles=item.style, capstyle='butt',
+                          alpha=item.alpha if item.alpha < 1 else None,
+                          label=item.name, zorder=DRAWING_ZORDER)
 
 
 def find_mappable(ax):
@@ -485,6 +620,28 @@ def _as_layout(obj):
         return Layout.from_dict(obj), None
     path = os.fspath(obj)
     return Layout.load(path), os.path.dirname(os.path.abspath(path))
+
+
+@contextmanager
+def _hidden(artists):
+    """Temporarily hide the visible ones of ``artists``."""
+    hidden = [a for a in artists if a.get_visible()]
+    for a in hidden:
+        a.set_visible(False)
+    try:
+        yield
+    finally:
+        for a in hidden:
+            a.set_visible(True)
+
+
+def _content(ax):
+    """What has been drawn in an axes (not its spines, ticks and patch)."""
+    out = list(ax.lines) + list(ax.patches) + list(ax.collections) + list(ax.texts) \
+        + list(ax.images) + list(ax.artists) + list(ax.tables)
+    if ax.legend_ is not None:
+        out.append(ax.legend_)
+    return out
 
 
 def _import_pymupdf():

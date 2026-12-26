@@ -23,10 +23,25 @@ for what users see.
 - `plot_layout/model.py`: the dataclass model (`Layout`, `Style`, item classes)
   and JSON (de)serialization. **No Qt, no matplotlib.**
 - `plot_layout/units.py`: unit conversion.
+- `plot_layout/markup.py`: the `*italic*`/`**bold**` parser (no Qt, no
+  matplotlib), used by `richtext.py` and by the preview's `PlacedText(rich=True)`.
+- `plot_layout/richtext.py`: `RichText`, a matplotlib `Text` subclass that
+  draws styled runs. It overrides `_get_layout` and `draw`, following
+  matplotlib's own line spacing, alignment and rotation rules. Text without
+  markup goes through `Text` unchanged. Math and plain pieces are measured
+  separately, because mathtext ignores a trailing space. Text items, panel
+  labels and `fl.text` use it, added with `fig.add_artist` (so they are in
+  `fig.artists`, not `fig.texts`). With usetex, each run is its own TeX string
+  wrapped in `\textbf`/`\textit` (`markup.to_latex`). TeX ignores the font
+  weight and style, so `_preprocess_math` wraps plain RichText the same way,
+  e.g. for bold panel labels. TeX's measurements drop leading and trailing
+  spaces, so these are added from `_tex_space`.
 - `plot_layout/mpl.py`: the loader (`load_layout`, `build_figure`,
   `FigureLayout`, `colorbar`, `style_rcparams`, `render_skeleton`) and PDF
   compositing with pymupdf. **Never import Qt here.** Users run it in scripts,
-  notebooks and on clusters.
+  notebooks and on clusters. With PDF items, `savefig` writes two matplotlib
+  passes: everything except the PDF items' axes and the figure-level artists
+  below the PDF pages, and those (on a transparent page) above them.
 - `plot_layout/template.py`: `make_template()` writes the starter plotting
   script (from the GUI's File menu and the Help dialog, or with
   `python -m plot_layout.template`). With `notebook=True`, used by *Copy
@@ -35,6 +50,10 @@ for what users see.
   when you add item types or loader features, because it is how users learn
   the API. tests/test_mpl.py runs the generated script with every example line
   uncommented.
+- `plot_layout/latex.py`: the LaTeX preamble and standalone file for
+  equations made outside the app (LaTeXiT, pdflatex) in the layout's font
+  (*Help → LaTeX for equations…*, `python -m plot_layout.latex`). The font
+  comes from `mpl.tex_font_name`; sizes are in `bp`, matplotlib's point. No Qt.
 - `plot_layout/presets/`: journal presets as JSON plus their loader.
 - `plot_layout/gui/`:
   - `qt.py`: binding shim (qtpy if installed, else PyQt5). Always import Qt from here.
@@ -63,7 +82,18 @@ for what users see.
   - `media.py`: reading and caching image/PDF content. Items store their
     physical source size in `native_w`/`native_h` (the PDF page box, or
     pixels / DPI; None when unknown). Keep them up to date when the file or
-    page changes.
+    page changes. `mime_media_files` turns drops and the clipboard into
+    paths: local files, or else PDF data (preferred, e.g. LaTeXiT) or an image,
+    written to a temporary folder. Those items are embedded and get an empty
+    `path` (`is_pasted_file`).
+  - `macpasteboard.py`: Qt 5 on macOS converts neither PDF pasteboard data
+    (`com.adobe.pdf`) nor promised files. LaTeXiT's drags and copies offer
+    only those, so the drop looks empty to Qt. This module reads the PDF
+    from the drag or general pasteboard through the Objective-C runtime
+    (ctypes, no PyObjC). It is used only when `active()`, i.e. on Qt's
+    `cocoa` platform, so offscreen tests never read the user's pasteboards.
+    To see what an app offers, call `macpasteboard.types(DRAG)` after a
+    drag.
 
 ## Conventions
 
@@ -73,7 +103,25 @@ for what users see.
   other units are converted on load.
 - Positions follow matplotlib: origin at the bottom left, and an axes box is the
   spine rectangle.
-- Item order = drawing order = panel-label lettering order.
+- Item order = drawing order = panel-label lettering order, except that
+  figure-level artists sit above all axes as in matplotlib: shapes and lines
+  (`fig.add_artist`, `mpl.DRAWING_ZORDER` = 1.5) and then text (zorder 3). The
+  preview's `PreviewScene.sync` sets z values the same way.
+- Point-based items (`PointsItem`: `ShapeItem`, `LineItem`, `HAS_POINTS`) are
+  dragged by their points: `get_points()`/`set_points()`, `partner(i)` for
+  Shift's 45° steps, and `translate()` for nudge and duplicate. The canvas
+  handles are point indices. `ShapeItem` stores its first point and the
+  vector to the second (`x, y, dx, dy`, like `FancyArrow`); `x2`/`y2` are
+  properties. Its `kind` (arrow, box, circle, star) only changes how
+  `ShapeItem.outline()` reads the two points. That one outline is used by
+  both the preview and matplotlib. The old `"arrow"` type in files loads as
+  a ShapeItem. `LineItem.segments` is a list of `[x1, y1, x2, y2]`, marked as
+  a length (lists are scaled on load).
+- Other items: `Item.GEOM` lists the attributes a drag changes, `(x, y)` for
+  text and `(x, y, w, h)` for boxes.
+- Colours are matplotlib colour strings. Edit them with `Form.add_color`
+  (a swatch with QColorDialog plus a text box), which refuses strings that
+  `matplotlib.colors.is_color_like` rejects.
 - Item names must be unique. They are the keys of `fl.axes` and are used by
   `sharex`/`sharey` and by `ColorbarItem.source`. Rename through
   `Layout.rename` so references are updated. `Layout._replace_refs` is the one
@@ -115,6 +163,14 @@ python -m pytest -q        # model, loader, PDF compositing and offscreen GUI te
 - PDF rasters: MuPDF pixmaps have premultiplied alpha. `mpl.render_pdf_page`
   un-premultiplies them, because matplotlib and the preview's
   `QImage.Format_RGBA8888` expect straight alpha.
+- usetex (`Style.usetex`, `latex_preamble`): `style_rcparams` sets
+  `text.usetex` and the preamble. The preview doesn't run LaTeX:
+  `resolve_font_files` then returns an installed font that looks like the one
+  LaTeX picks (`tex_font_name`, which mirrors matplotlib's TexManager). Tick
+  labels use Computer Modern (`Fonts.ticks`), because with usetex they are
+  math. `render.simplify_tex` strips LaTeX text commands. A test renders with
+  real LaTeX, and is skipped if `mpl.missing_latex_tools()` finds no latex
+  or dvipng.
 - Fonts: always resolve them with `mpl.resolve_font_files(style)`. A bare string
   passed as `FontProperties(family='sans-serif')` is parsed as a fontconfig
   pattern and fails. The preview then falls back silently to Qt's default

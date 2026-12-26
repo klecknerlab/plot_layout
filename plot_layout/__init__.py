@@ -13,15 +13,15 @@ when one of the figure functions is used.
 """
 
 from .model import (Layout, Style, AxesItem, ColorbarItem, TextItem, ImageItem, PdfItem,
-                    FORMAT_VERSION)
+                    ShapeItem, LineItem, FORMAT_VERSION)
 
 __version__ = '0.1.0'
 
 _MPL_NAMES = {'load_layout', 'build_figure', 'FigureLayout', 'colorbar', 'apply_style',
-              'style_context', 'style_rcparams', 'panel_label', 'render_skeleton'}
+              'style_context', 'style_rcparams', 'panel_label', 'render_skeleton', 'RichText'}
 
 __all__ = ['Layout', 'Style', 'AxesItem', 'ColorbarItem', 'TextItem', 'ImageItem',
-           'PdfItem', 'FORMAT_VERSION'] + sorted(_MPL_NAMES)
+           'PdfItem', 'ShapeItem', 'LineItem', 'FORMAT_VERSION'] + sorted(_MPL_NAMES)
 
 
 def __getattr__(name):

@@ -12,11 +12,16 @@ snapped to:
 
 A snap to items/page wins if it is within the tolerance; otherwise the value
 is rounded to the grid (if enabled) or to the display unit's resolution.
+
+Shapes and lines snap the dragged point (or, when moved, the edges and
+centre of the box around their points) the same way, and other items snap to
+their points.
 """
 
+import math
 from dataclasses import dataclass, asdict, fields
 
-from ..model import ImageItem
+from ..model import ImageItem, ShapeItem
 
 MIN_SIZE_MM = 0.5
 
@@ -74,6 +79,11 @@ class Targets:
                             (item.y + item.h, f'{n} top')]
                 self.widths.append((item.w, f'width of {n}'))
                 self.heights.append((item.h, f'height of {n}'))
+            elif item.HAS_POINTS:
+                for i, (x, y) in enumerate(item.get_points()):
+                    what = point_name(item, i)
+                    self.xs.append((x, f'{item.name} {what}'))
+                    self.ys.append((y, f'{item.name} {what}'))
             else:
                 self.xs.append((item.x, f'{item.name}'))
                 self.ys.append((item.y, f'{item.name}'))
@@ -162,8 +172,20 @@ class Snapper:
 def drag_geometry(item, handle, g0, dx, dy, snapper):
     """New geometry for ``item`` dragged by ``(dx, dy)`` mm from geometry ``g0``.
 
-    ``handle`` is 'move' or a combination of 'l'/'r' and 't'/'b'.
+    ``handle`` is 'move' or a combination of 'l'/'r' and 't'/'b'.  For shapes
+    and lines, the geometry is their list of points and ``handle`` is 'move'
+    or the index of the dragged point.
     """
+    if item.HAS_POINTS:
+        pts = [tuple(p) for p in g0]
+        if handle == 'move':
+            xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+            sx = snapper.snap_move('x', min(xs) + dx, max(xs) - min(xs)) - min(xs)
+            sy = snapper.snap_move('y', min(ys) + dy, max(ys) - min(ys)) - min(ys)
+            return [(x + sx, y + sy) for x, y in pts]
+        x, y = pts[handle]
+        pts[handle] = (snapper.snap_move('x', x + dx, 0.0), snapper.snap_move('y', y + dy, 0.0))
+        return pts
     if not item.HAS_BOX:
         return (snapper.snap_move('x', g0[0] + dx, 0.0), snapper.snap_move('y', g0[1] + dy, 0.0))
 
@@ -196,3 +218,23 @@ def drag_geometry(item, handle, g0, dx, dy, snapper):
                 x = right - w
             snapper.guides = [g for g in snapper.guides if g.axis == 'y']
     return (x, y, w, h)
+
+
+def point_name(item, i):
+    """How snap guides name point ``i`` of a shape or line item."""
+    if isinstance(item, ShapeItem):
+        if item.kind == 'arrow':
+            return ('start', 'tip')[i]
+        return ('corner', 'corner')[i] if item.kind == 'box' else 'edge'
+    return 'end'
+
+
+def constrain_angle(fixed, moving, step_deg=45.0):
+    """Turn ``moving`` about ``fixed`` so the direction between them is a
+    multiple of ``step_deg``, keeping their distance."""
+    dx, dy = moving[0] - fixed[0], moving[1] - fixed[1]
+    L = math.hypot(dx, dy)
+    if L == 0:
+        return tuple(moving)
+    a = math.radians(round(math.degrees(math.atan2(dy, dx)) / step_deg) * step_deg)
+    return (fixed[0] + L * math.cos(a), fixed[1] + L * math.sin(a))

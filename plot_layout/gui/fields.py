@@ -127,6 +127,74 @@ class CommitTextEdit(QtWidgets.QPlainTextEdit):
         super().keyPressEvent(event)
 
 
+def parse_color(s):
+    """Normalise a colour typed by the user; ValueError if matplotlib can't read it."""
+    from matplotlib.colors import is_color_like
+    s = s.strip()
+    if not s or not is_color_like(s):
+        raise ValueError(f'{s!r} is not a colour (try a name, #rrggbb, a grey level '
+                         f'like 0.5, C0 … C9, or none)')
+    return s
+
+
+class ColorEdit(QtWidgets.QWidget):
+    """A colour swatch that opens a colour picker, next to a text box that
+    takes any matplotlib colour.  Emits ``committed`` with the colour text."""
+    committed = Signal(str)
+
+    def __init__(self, parent=None, allow_none=False):
+        super().__init__(parent)
+        h = QtWidgets.QHBoxLayout(self)
+        h.setContentsMargins(0, 0, 0, 0)
+        self.button = QtWidgets.QToolButton()
+        self.button.setObjectName('color_swatch')
+        self.button.setToolTip('Choose a colour')
+        self.button.setIconSize(QtCore.QSize(28, 14))
+        self.edit = CommitLineEdit()
+        self.edit.setPlaceholderText('none' if allow_none else 'e.g. black, #1f77b4, C0')
+        h.addWidget(self.button)
+        h.addWidget(self.edit, 1)
+        self.button.clicked.connect(self.pick)
+        self.edit.committed.connect(self.committed.emit)
+
+    def set_text(self, s):
+        self.edit.set_text(s)
+        self.button.setIcon(QtGui.QIcon(swatch(s, self.button.iconSize())))
+
+    def pick(self):
+        from .render import to_qcolor
+        initial = to_qcolor(self.edit.text())
+        if initial.alpha() == 0:
+            initial = QtGui.QColor('black')
+        c = QtWidgets.QColorDialog.getColor(initial, self, 'Choose colour')
+        if c.isValid():
+            self.edit.set_text(c.name())
+            self.committed.emit(c.name())
+
+
+def swatch(color, size):
+    """A pixmap showing ``color`` (checkered where it is transparent)."""
+    from .render import to_qcolor
+    pm = QtGui.QPixmap(size)
+    pm.fill(QtGui.QColor('white'))
+    p = QtGui.QPainter(pm)
+    c = to_qcolor(color)
+    if c.alpha() < 255:
+        n = 5
+        for i in range(0, size.width(), n):
+            for j in range(0, size.height(), n):
+                if (i // n + j // n) % 2:
+                    p.fillRect(i, j, n, n, QtGui.QColor(200, 200, 200))
+    p.fillRect(pm.rect(), c)
+    p.setPen(QtGui.QColor(120, 120, 120))
+    p.drawRect(pm.rect().adjusted(0, 0, -1, -1))
+    if c.alpha() == 0:
+        p.setPen(QtGui.QPen(QtGui.QColor(200, 0, 0), 1.5))
+        p.drawLine(1, size.height() - 2, size.width() - 2, 1)
+    p.end()
+    return pm
+
+
 def _parse_float(s):
     s = s.strip().replace('−', '-')
     if not s:
@@ -228,6 +296,22 @@ class Form(QtWidgets.QWidget):
                 w.setPlaceholderText(placeholder(self.doc.layout, obj))
         self._refreshers.append(refresh)
         return self.add_row(label, w, tip)
+
+    def add_color(self, attr, label, setter=None, tip=None, allow_none=False):
+        w = ColorEdit(allow_none=allow_none)
+
+        def commit(s):
+            try:
+                v = parse_color(s)
+            except ValueError as e:
+                self.doc.message.emit(f'{label}: {e}')
+                self.doc.changed.emit()       # show the stored colour again
+                return
+            self.commit(attr, v, label, setter)
+        w.committed.connect(commit)
+        self._refreshers.append(lambda obj: w.set_text(str(getattr(obj, attr))))
+        return self.add_row(label, w, tip or 'Click the swatch to pick a colour, or type any '
+                                             'matplotlib colour (black, #1f77b4, 0.5, C0, …)')
 
     def add_bool(self, attr, label, setter=None, tip=None):
         w = QtWidgets.QCheckBox()
@@ -357,6 +441,10 @@ class Form(QtWidgets.QWidget):
                 w.set_text(json.dumps(v, indent=1) if v else '')
         self._refreshers.append(refresh)
         return self.add_row(label, w, tip)
+
+    def on_refresh(self, fn):
+        """Call ``fn(obj)`` whenever the form is refreshed (e.g. to show/hide rows)."""
+        self._refreshers.append(fn)
 
     def add_custom(self, label, widget, refresh=None, tip=None):
         if refresh is not None:

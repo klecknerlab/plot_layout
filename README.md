@@ -13,7 +13,11 @@ matplotlib figure you can draw on.
   check the journal's current guidelines (each preset's notes say how well its
   numbers are verified). You can add your own presets.
 - Item types: axes, colorbars (positioned independently of their axes), text,
-  raster images and **PDF pages** (inserted as vector graphics when you save a PDF).
+  raster images, **PDF pages** (inserted as vector graphics when you save a PDF),
+  **shapes** (block arrows, boxes, circles and stars) and straight **lines**.
+- `*italic*` and `**bold**` in text items and panel labels.
+- Optional LaTeX typesetting (matplotlib's `usetex`), for amsmath, packages and
+  anything else mathtext can't do.
 - Automatic panel labels (a, b, … / A, B, … / (a), …), lettered in tab order.
 - Undo/redo, and a fast preview that uses the same fonts and tick rules as
   matplotlib. *Render with matplotlib* (Ctrl+R) shows the exact result.
@@ -60,11 +64,16 @@ Shortcuts below say Ctrl; on a Mac, use ⌘.
 - Choose the display unit (mm, cm, in, pt) in the toolbar or the Figure tab.
   Lengths are always stored in mm, so changing it only changes how they are
   shown and entered.
-- Insert items with the toolbar or Ctrl+1–4: axes, colorbar, text, image.
+- Insert items with the toolbar or Ctrl+1–6: axes, colorbar, text, image, arrow,
+  lines. Boxes, circles and stars are in the *Insert* menu and in the menu of
+  the toolbar's *Add Arrow* button.
   Ctrl+D duplicates the selected item.
   *Add Image…* accepts raster images and PDFs and tells them apart by their
   contents. You can also **drag files onto the preview**: each one is placed
   with its top-left corner where you drop it. Dropping a `.json` layout opens it.
+  You can also drop a PDF or image dragged from another app, such as an
+  equation from LaTeXiT, or paste one with Ctrl+V (*Edit → Paste image or
+  PDF*). It is embedded in the layout.
 - Images and PDFs come in at their **actual size**: the page size for a PDF,
   or pixels ÷ DPI for an image that records its DPI (matplotlib's PNGs do).
   Anything larger than the page is scaled down to fit, and the status bar says
@@ -77,6 +86,60 @@ Shortcuts below say Ctrl; on a Mac, use ⌘.
 - Drag to move. Drag edges or corners to resize. Shift+drag constrains the move
   to one direction. Arrow keys nudge (hold Shift for bigger steps), and Del
   deletes.
+- **Shapes** are defined by two points, which you drag in the preview:
+  - an arrow goes from its start to its tip;
+  - a box has the points at opposite corners;
+  - a circle or star has them at the ends of a diameter, and a star points at
+    the second one.
+
+  Drag the body to move the whole shape. Shift while dragging a point keeps
+  the direction to steps of 45°, so a box becomes a square. The *Type*
+  dropdown in the shape's tab switches between arrow, box, circle and star,
+  keeping the points. Untick *Fill* for an outline only. Arrows also have a
+  shaft width, head size and an optional second head, and stars a number of
+  points.
+- **Lines**: one lines item holds any number of straight lines with the same
+  colour, width and style (solid, dashed, dotted, dash-dot). Add and remove
+  lines, or type their coordinates, in its tab. Drag an end in the preview to
+  move it, or a line to move them all. For lines in another style, add
+  another lines item.
+- **Text** items and panel labels understand `*italic*`, `**bold**` and
+  `***bold italic***`, which can be mixed with mathtext (`$...$`). Write `\*`
+  for a literal star. A star that can't start or end emphasis, as in
+  `p < 0.05 *`, stays a star.
+- **LaTeX** (*Use LaTeX* in the figure tab's Fonts section) typesets all text
+  with LaTeX, through matplotlib's `text.usetex`. It needs a LaTeX
+  installation with `dvipng` on the `PATH` of the program you run.
+  - Matplotlib's own mathtext already covers a lot (`\vec`, `\hat`, `\frac`,
+    Greek, `\mathbf`…). Turn on LaTeX for what it lacks: `pmatrix`,
+    `\boldsymbol`, `\text`, `align`, `siunitx` and other packages.
+  - Text must then be valid LaTeX, e.g. `50\%`, `\&`, `\#`.
+  - The *LaTeX preamble* box (default `\usepackage{amsmath}`) loads packages.
+  - LaTeX uses the first font in *Preferred fonts* that it knows (Helvetica,
+    Times, Palatino, Charter, …), or Computer Modern. The *Resolved font* line
+    shows which one.
+  - Math, including the tick labels, uses the LaTeX math font (Computer
+    Modern) unless you change it: for sans-serif math in Helvetica, add
+    `\usepackage[helvet]{sfmath}` to the preamble.
+  - `*italic*`/`**bold**` still work: each styled piece is typeset on its own
+    and placed after the previous one. Bold panel labels and text items are
+    wrapped in `\textbf{…}`, because LaTeX ignores matplotlib's font weight.
+  - The preview approximates LaTeX. The render window (Ctrl+R) shows the real
+    thing, and LaTeX errors appear at its bottom.
+- **Equations with colour, or anything else LaTeX can do**: typeset them
+  with LaTeX and insert the PDF. *Help → LaTeX for equations…* gives the
+  preamble and font size that match the figure's text and math, for LaTeXiT
+  or as a standalone `.tex` file (also `python -m plot_layout.latex
+  layout.json equation.tex`). Drop or paste the PDF: it comes in at its actual size, so its font
+  size matches. Don't scale it (*Set to original size* undoes a resize). LaTeX can't use Arial, so the template uses
+  Helvetica, which looks almost the same.
+- Colours (shapes, lines, text) have a swatch that opens a colour picker. You
+  can also type any matplotlib colour: a name, `#1f77b4`, a grey level such as
+  `0.5`, `C0`…`C9`, or `none`.
+- Shapes, lines and text are always drawn above axes, images and PDFs, as in
+  matplotlib, where they belong to the figure rather than to an axes. Text is
+  drawn above shapes and lines. Otherwise, the tab order is the drawing
+  order.
 - **Snapping** (the *Snap* toolbar button, or *View → Snapping*): while you
   drag, items snap to:
   - the edges and centres of other items and of the page;
@@ -87,7 +150,7 @@ Shortcuts below say Ctrl; on a Mac, use ⌘.
   Mac) suspends snapping. These settings are editor preferences, saved in
   `~/.config/plot_layout/plot_layout.ini` rather than in the layout.
 - Each item has its own tab. Drag tabs to reorder items, which changes the
-  panel lettering and the drawing order.
+  panel lettering and the drawing order (see above).
 - Ctrl+wheel zooms, Ctrl+0 fits the page to the window, and Ctrl+9 shows the
   page at roughly actual size.
 - The dashed outline around each axes shows how far its labels reach.
@@ -148,9 +211,12 @@ colorbars, labels and saving. It runs as is, and you uncomment what you need.
 
 ### Notes
 
-- **Always save with `fl.savefig`.** With PDF items, it writes the matplotlib
-  part first and then stamps the vector PDF pages on top (this needs `pymupdf`).
-  On screen and in raster formats, PDF items are drawn as raster images.
+- **Always save with `fl.savefig`.** With PDF items, it inserts the vector PDF
+  pages into the matplotlib output (this needs `pymupdf`). They are stacked as
+  on screen: other axes below the PDF pages, and shapes, lines, text, panel labels and
+  anything you draw into a PDF item's own axes (e.g. `fl['pdf1'].annotate(…)`)
+  above them. On screen and in raster formats, PDF items are drawn as raster
+  images.
 - Don't use `bbox_inches='tight'`, because it changes the figure size. Jupyter's
   inline backend crops figures *for display only*, so the saved file still has
   the size from the layout.
@@ -162,7 +228,12 @@ colorbars, labels and saving. It runs as is, and you uncomment what you need.
 - `python -m plot_layout.mpl layout.json out.pdf` renders the layout with empty
   axes.
 - Text items are in `fl.texts` (a `{name: Text}` dict), and
-  `fl.panel_label(name)` returns an item's panel label.
+  `fl.panel_label(name)` returns an item's panel label. Shapes are in
+  `fl.shapes` (matplotlib patches, e.g. `fl.shapes['arrow1'].set_facecolor('C0')`),
+  and lines items in `fl.lines` (one `LineCollection` each).
+- `fl.text(x, y, '*(a)* **note**')` adds text at a position in mm from the
+  bottom left, with the same `*italic*`/`**bold**` markup. To use the markup
+  elsewhere, `pl.RichText` is a drop-in `matplotlib.text.Text`.
 
 ## File format
 

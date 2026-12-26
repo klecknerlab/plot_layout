@@ -13,6 +13,7 @@ Conventions (matching matplotlib):
 """
 
 import json
+import math
 import uuid
 import string
 from dataclasses import dataclass, field, fields
@@ -57,6 +58,10 @@ class Style:
     #: Preferred fonts for the generic family, comma separated, most preferred first.
     font_names: str = 'Arial, Helvetica, DejaVu Sans'
     mathtext_fontset: str = 'dejavusans'
+    #: Typeset all text with LaTeX (matplotlib's ``text.usetex``).  Needs LaTeX installed.
+    usetex: bool = False
+    #: LaTeX preamble (``text.latex.preamble``), used only with ``usetex``.
+    latex_preamble: str = r'\usepackage{amsmath}'
 
     font_size: float = 7.0
     label_size: float = 7.0
@@ -106,14 +111,23 @@ class Item:
     HAS_BOX = False
     HAS_PANEL_LABEL = False
 
+    HAS_POINTS = False
+    #: Model attributes that the preview changes when the item is dragged.
+    GEOM = ('x', 'y')
+
     id: str = field(default_factory=new_id)
     name: str = ''
+
+    def translate(self, dx, dy):
+        self.x += dx
+        self.y += dy
 
 
 @dataclass
 class BoxItem(Item):
     """An item occupying a rectangle; (x, y) is its bottom left corner."""
     HAS_BOX = True
+    GEOM = ('x', 'y', 'w', 'h')
 
     x: float = length(15.0)
     y: float = length(10.0)
@@ -227,7 +241,188 @@ class PdfItem(ImageItem):
     page: int = 0
 
 
-ITEM_TYPES = {cls.TYPE: cls for cls in (AxesItem, ColorbarItem, TextItem, ImageItem, PdfItem)}
+SHAPE_KINDS = ('arrow', 'box', 'circle', 'star')
+LINE_STYLES = ('solid', 'dashed', 'dotted', 'dashdot')
+
+
+class PointsItem(Item):
+    """Mixin for items defined by points that are dragged in the preview
+    (shapes and lines).  They have no box and are drawn above all axes."""
+    HAS_POINTS = True
+
+    def get_points(self):
+        raise NotImplementedError
+
+    def set_points(self, pts):
+        raise NotImplementedError
+
+    def partner(self, i):
+        """Index of the point that stays put when point ``i`` is dragged with Shift."""
+        return i ^ 1
+
+    def translate(self, dx, dy):
+        self.set_points([(x + dx, y + dy) for x, y in self.get_points()])
+
+
+@dataclass
+class ShapeItem(PointsItem):
+    """An arrow, box, circle or star, defined by two points.
+
+    * arrow: from its start ``(x, y)`` to its tip ``(x + dx, y + dy)``;
+    * box: the two points are opposite corners;
+    * circle and star: the two points are the ends of a diameter (a star's
+      tip points at the second one).
+
+    Drawn on top of all axes, like other figure-level artists in matplotlib.
+    """
+    TYPE = 'shape'
+    GEOM = ('x', 'y', 'dx', 'dy')
+
+    kind: str = 'arrow'
+    x: float = length(20.0)
+    y: float = length(30.0)
+    dx: float = length(20.0)
+    dy: float = length(-10.0)
+    #: Arrows: width of the shaft, and width and length of the head (mm).
+    width: float = length(2.0)
+    head_width: float = length(5.0)
+    head_length: float = length(4.0)
+    double_headed: bool = False
+    #: Stars: number of points.
+    star_points: int = 5
+    fill: bool = True
+    color: str = '#d62728'
+    alpha: float = 1.0
+    #: Outline colour and width (pt); a width of 0 means no outline.
+    edge_color: str = 'black'
+    edge_width: float = 0.0
+
+    @property
+    def PREFIX(self):           # new shapes are named arrow1, box1, ...
+        return self.kind if self.kind in SHAPE_KINDS else 'shape'
+
+    # The second point, as settable properties (not stored: the file has dx, dy).
+    @property
+    def x2(self):
+        return self.x + self.dx
+
+    @x2.setter
+    def x2(self, v):
+        self.dx = v - self.x
+
+    @property
+    def y2(self):
+        return self.y + self.dy
+
+    @y2.setter
+    def y2(self, v):
+        self.dy = v - self.y
+
+    def get_points(self):
+        return [(self.x, self.y), (self.x2, self.y2)]
+
+    def set_points(self, pts):
+        (self.x, self.y), (x2, y2) = pts
+        self.dx, self.dy = x2 - self.x, y2 - self.y
+
+    def outline(self, pts=None):
+        """The shape in mm from the bottom left of the figure.
+
+        ``('circle', (cx, cy), r)`` for a circle, else ``('polygon', [(x, y), ...])``
+        (empty if the two points coincide).  ``pts`` overrides the two points.
+        """
+        (x1, y1), (x2, y2) = pts or self.get_points()
+        dx, dy = x2 - x1, y2 - y1
+        if self.kind == 'circle':
+            return 'circle', ((x1 + x2) / 2, (y1 + y2) / 2), math.hypot(dx, dy) / 2
+        if self.kind == 'box':
+            if dx == 0 or dy == 0:
+                return 'polygon', []
+            return 'polygon', [(x1, y1), (x2, y1), (x2, y2), (x1, y2)]
+        if self.kind == 'star':
+            return 'polygon', star_polygon(x1, y1, dx, dy, self.star_points)
+        return 'polygon', arrow_polygon(x1, y1, dx, dy, self.width, self.head_width,
+                                        self.head_length, self.double_headed)
+
+
+def star_polygon(x, y, dx, dy, n=5):
+    """A star with ``n`` points between ``(x, y)`` and ``(x + dx, y + dy)``
+    (the ends of a diameter of its outer circle; one point aims at the second)."""
+    n = max(3, int(n))
+    R = math.hypot(dx, dy) / 2
+    if R < 1e-9:
+        return []
+    cx, cy = x + dx / 2, y + dy / 2
+    a0 = math.atan2(dy, dx)
+    # Inner radius of a regular star polygon {n/2}; plainer for 3 and 4 points.
+    r = R * math.cos(2 * math.pi / n) / math.cos(math.pi / n) if n >= 5 else 0.4 * R
+    pts = []
+    for k in range(2 * n):
+        rad = R if k % 2 == 0 else r
+        a = a0 + k * math.pi / n
+        pts.append((cx + rad * math.cos(a), cy + rad * math.sin(a)))
+    return pts
+
+
+def _default_segments():
+    return [[20.0, 20.0, 40.0, 20.0]]
+
+
+@dataclass
+class LineItem(PointsItem):
+    """One or more straight lines with a common colour, width and style.
+
+    ``segments`` is a list of ``[x1, y1, x2, y2]`` in mm from the bottom left.
+    """
+    TYPE = 'lines'
+    PREFIX = 'lines'
+    GEOM = ('segments',)
+
+    segments: list = field(default_factory=_default_segments, metadata={'length': True})
+    color: str = 'black'
+    #: Line width in points.
+    width: float = 1.0
+    style: str = 'solid'
+    alpha: float = 1.0
+
+    def get_points(self):
+        """Both ends of every segment: ``[start0, end0, start1, end1, ...]``."""
+        return [p for s in self.segments for p in ((s[0], s[1]), (s[2], s[3]))]
+
+    def set_points(self, pts):
+        self.segments = [[*pts[i], *pts[i + 1]] for i in range(0, len(pts) - 1, 2)]
+
+
+def arrow_polygon(x, y, dx, dy, width, head_width, head_length, double_headed=False):
+    """Outline of a block arrow from ``(x, y)`` to ``(x + dx, y + dy)``.
+
+    The head never gets longer than the arrow (half of it when double
+    headed), nor narrower than the shaft.
+    """
+    L = math.hypot(dx, dy)
+    if L < 1e-9:
+        return []
+    ux, uy = dx / L, dy / L
+    nx, ny = -uy, ux                       # unit normal, to the left
+    hl = max(0.0, min(head_length, L / 2 if double_headed else L))
+    w = max(0.0, width) / 2
+    hw = max(width, head_width) / 2
+
+    # The left half as (distance along, distance to the left), from start to tip.
+    if double_headed:
+        half = [(hl, hw), (hl, w)]
+    else:
+        half = [(0.0, w)]
+    half += [(L - hl, w), (L - hl, hw)]
+    outline = ([(0.0, 0.0)] if double_headed else []) + half + [(L, 0.0)] \
+        + [(a, -c) for a, c in reversed(half)]
+    return [(x + ux * a + nx * c, y + uy * a + ny * c) for a, c in outline]
+
+
+ITEM_TYPES = {cls.TYPE: cls for cls in (AxesItem, ColorbarItem, TextItem, ImageItem, PdfItem,
+                                        ShapeItem, LineItem)}
+ITEM_TYPES['arrow'] = ShapeItem     # files from before shapes had other kinds
+
 
 
 # ---------------------------------------------------------------------------
@@ -434,6 +629,12 @@ def _dc_from_dict(cls, d, scale=1.0):
             continue
         v = d[f.name]
         if f.metadata.get('length') and v is not None:
-            v = float(v) * scale
+            v = _scale_lengths(v, scale)
         kw[f.name] = v
     return cls(**kw)
+
+
+def _scale_lengths(v, scale):
+    if isinstance(v, (list, tuple)):
+        return [_scale_lengths(e, scale) for e in v]
+    return float(v) * scale

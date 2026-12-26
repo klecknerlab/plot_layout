@@ -3,7 +3,7 @@ import json
 import pytest
 
 from plot_layout.model import (Layout, AxesItem, ColorbarItem, TextItem, ImageItem, PdfItem,
-                               format_panel_label)
+                               ShapeItem, LineItem, format_panel_label)
 from plot_layout.presets import load_presets, apply_preset
 
 
@@ -93,3 +93,69 @@ def test_presets():
     apply_preset(L, presets['Nature'], 'double column')
     assert L.width == 183 and L.height == 170 and L.preset == 'Nature'
     assert L.style.panel_label_format == 'a'
+
+
+def test_arrow_outline_and_second_point():
+    a = ShapeItem(x=0, y=0, dx=10, dy=0, width=2, head_width=6, head_length=4)
+    kind, pts = a.outline()
+    assert kind == 'polygon'
+    assert pts == pytest.approx([(0, 1), (6, 1), (6, 3), (10, 0), (6, -3), (6, -1), (0, -1)])
+    a.double_headed = True
+    assert a.outline()[1][0] == pytest.approx((0, 0)) and (10, 0) in a.outline()[1]
+    # The head is never longer than the arrow, nor narrower than the shaft.
+    short = ShapeItem(x=5, y=5, dx=0, dy=2, width=4, head_width=1, head_length=10)
+    xs = [p[0] for p in short.outline()[1]]
+    assert min(xs) == pytest.approx(3) and max(xs) == pytest.approx(7)
+    assert ShapeItem(dx=0, dy=0).outline()[1] == []
+    # The second point is a property: setting it changes dx/dy, not the first point.
+    a.x2, a.y2 = 3, 4
+    assert (a.x, a.y, a.dx, a.dy) == (0, 0, 3, 4)
+
+
+def test_other_shapes():
+    box = ShapeItem(kind='box', x=10, y=20, dx=5, dy=-8)
+    assert box.outline() == ('polygon', [(10, 20), (15, 20), (15, 12), (10, 12)])
+    circle = ShapeItem(kind='circle', x=0, y=0, dx=6, dy=8)
+    assert circle.outline() == ('circle', (3, 4), 5)
+    star = ShapeItem(kind='star', x=0, y=-5, dx=0, dy=10, star_points=5)
+    pts = star.outline()[1]
+    assert len(pts) == 10
+    assert pts[0] == pytest.approx((0, 5))            # a point aims at the second point
+    radii = [(x ** 2 + y ** 2) ** 0.5 for x, y in pts]
+    assert max(radii) == pytest.approx(5) and min(radii) == pytest.approx(5 * 0.381966, rel=1e-4)
+    L = Layout()
+    assert [L.add(ShapeItem(kind=k)).name for k in ('arrow', 'box', 'star', 'box')] == \
+        ['arrow1', 'box1', 'star1', 'box2']
+
+
+def test_shape_roundtrip_and_old_arrow_type():
+    L = Layout()
+    L.add(ShapeItem(x=25.4, y=12.7, dx=50.8, dy=0, width=2.54))
+    d = L.to_dict()
+    assert d['items'][0]['type'] == 'shape' and 'x2' not in d['items'][0]
+    # A file written in inches is converted to mm on load.
+    d['length_unit'] = 'in'
+    for k in ('x', 'y', 'dx', 'dy', 'width', 'head_width', 'head_length'):
+        d['items'][0][k] /= 25.4
+    a = Layout.from_dict(d).items[0]
+    assert (a.x, a.y, a.dx, a.width) == pytest.approx((25.4, 12.7, 50.8, 2.54))
+    # Layouts saved when shapes were only arrows still load.
+    d['items'][0]['type'] = 'arrow'
+    a = Layout.from_dict(d).items[0]
+    assert isinstance(a, ShapeItem) and a.kind == 'arrow'
+
+
+def test_lines_points_and_units():
+    item = LineItem(segments=[[0, 0, 10, 0], [0, 5, 10, 5]])
+    assert item.get_points() == [(0, 0), (10, 0), (0, 5), (10, 5)]
+    assert item.partner(2) == 3 and item.partner(1) == 0
+    item.translate(1, 2)
+    assert item.segments == [[1, 2, 11, 2], [1, 7, 11, 7]]
+    item.set_points([(0, 0), (1, 1)])
+    assert item.segments == [[0, 0, 1, 1]]
+    L = Layout()
+    L.add(LineItem(segments=[[25.4, 0, 50.8, 25.4]]))
+    d = L.to_dict()
+    d['length_unit'] = 'in'
+    d['items'][0]['segments'] = [[1, 0, 2, 1]]
+    assert Layout.from_dict(d).items[0].segments[0] == pytest.approx([25.4, 0, 50.8, 25.4])

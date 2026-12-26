@@ -7,7 +7,9 @@ import os
 from .qt import QtCore, QtGui, QtWidgets, Qt
 from .document import Document
 from .canvas import PreviewScene, PreviewView
-from .media import MediaCache, read_media_file, detect_kind, MEDIA_FILTER
+from .media import (MediaCache, read_media_file, detect_kind, MEDIA_FILTER,
+                    mime_has_media, mime_media_files, is_pasted_file, describe_formats)
+from . import macpasteboard
 from .snap import SnapSettings
 from . import tabs
 from .. import model as M
@@ -124,7 +126,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.a_add_image = A('Add &Image…', self.add_media, 'Ctrl+4',
                              'Insert raster images or PDFs (PDFs stay vector on PDF export); '
                              'you can also drag files onto the preview')
+        self.a_add_arrow = A('Add A&rrow', lambda: self.add_item(M.ShapeItem, kind='arrow'),
+                             'Ctrl+5', 'Add a block arrow; drag its ends in the preview')
+        self.a_add_box = A('Add &Box', lambda: self.add_item(M.ShapeItem, kind='box'),
+                           tip='Add a rectangle; drag its corners in the preview')
+        self.a_add_circle = A('Add C&ircle', lambda: self.add_item(M.ShapeItem, kind='circle'),
+                              tip='Add a circle; drag the ends of a diameter in the preview')
+        self.a_add_star = A('Add &Star', lambda: self.add_item(M.ShapeItem, kind='star'),
+                            tip='Add a star; drag the ends of a diameter in the preview')
+        self.a_add_lines = A('Add &Lines', lambda: self.add_item(M.LineItem), 'Ctrl+6',
+                             'Add straight lines (one item can hold several, with the same '
+                             'colour and width)')
         self.a_duplicate = A('&Duplicate', self.duplicate_item, 'Ctrl+D')
+        self.a_paste = A('&Paste image or PDF', self.paste, K.Paste,
+                         tip='Insert an image or PDF from the clipboard, e.g. an equation copied in LaTeXiT')
         self.a_delete = A('De&lete', self.delete_item, tip='Delete the selected item (Del in the preview)')
         self.a_fit = A('&Fit to window', self.view.fit, 'Ctrl+0')
         self.a_zoom_in = A('Zoom &in', lambda: self.view.zoom(1.25), K.ZoomIn)
@@ -136,6 +151,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.a_render = A('&Render with matplotlib', self.show_render, 'Ctrl+R',
                           'Show an exact rendering of the layout through matplotlib')
         self.a_usage = A('&Using the layout in Python…', self.show_usage)
+        self.a_equations = A('&LaTeX for equations…', self.show_equations,
+                             tip='LaTeX preamble and font size that match the figure, for '
+                                 'equations made in LaTeXiT or pdflatex and inserted as PDFs')
 
         # Snapping (editor preferences, not part of the layout file).
         snap = self.scene.snap
@@ -160,11 +178,16 @@ class MainWindow(QtWidgets.QMainWindow):
                   self.a_template, self.a_copy_template, None, self.a_quit):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu('&Edit')
-        for a in (self.a_undo, self.a_redo, None, self.a_duplicate, self.a_delete):
+        for a in (self.a_undo, self.a_redo, None, self.a_paste, self.a_duplicate, self.a_delete):
             m.addSeparator() if a is None else m.addAction(a)
         m = mb.addMenu('&Insert')
-        for a in (self.a_add_axes, self.a_add_cbar, self.a_add_text, self.a_add_image):
-            m.addAction(a)
+        for a in (self.a_add_axes, self.a_add_cbar, self.a_add_text, self.a_add_image, None,
+                  self.a_add_arrow, self.a_add_box, self.a_add_circle, self.a_add_star,
+                  self.a_add_lines):
+            m.addSeparator() if a is None else m.addAction(a)
+        self.shape_menu = QtWidgets.QMenu('Shapes', self)
+        for a in (self.a_add_arrow, self.a_add_box, self.a_add_circle, self.a_add_star):
+            self.shape_menu.addAction(a)
         m = mb.addMenu('&View')
         for a in (self.a_fit, self.a_zoom_in, self.a_zoom_out, self.a_actual, None,
                   self.a_extents, None, self.a_render):
@@ -176,15 +199,26 @@ class MainWindow(QtWidgets.QMainWindow):
             self.snap_menu.addSeparator() if a is None else self.snap_menu.addAction(a)
         m = mb.addMenu('&Help')
         m.addAction(self.a_usage)
+        m.addAction(self.a_equations)
 
         tb = self.addToolBar('Main')
         tb.setObjectName('main_toolbar')
         tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
         tb.setMovable(False)
         for a in (self.a_new, self.a_open, self.a_save, None, self.a_undo_tb, self.a_redo_tb, None,
-                  self.a_add_axes, self.a_add_cbar, self.a_add_text, self.a_add_image, None, self.a_duplicate, self.a_delete, None, self.a_fit,
-                  self.a_render):
-            tb.addSeparator() if a is None else tb.addAction(a)
+                  self.a_add_axes, self.a_add_cbar, self.a_add_text, self.a_add_image,
+                  'shapes', self.a_add_lines, None, self.a_duplicate, self.a_delete, None,
+                  self.a_fit, self.a_render):
+            if a == 'shapes':
+                # One button for the shapes: click for an arrow, or pick from its menu.
+                b = QtWidgets.QToolButton()
+                b.setDefaultAction(self.a_add_arrow)
+                b.setMenu(self.shape_menu)
+                b.setPopupMode(QtWidgets.QToolButton.MenuButtonPopup)
+                b.setToolButtonStyle(Qt.ToolButtonTextOnly)
+                tb.addWidget(b)
+            else:
+                tb.addSeparator() if a is None else tb.addAction(a)
         tb.addSeparator()
         snap_button = QtWidgets.QToolButton()
         snap_button.setDefaultAction(self.a_snap)
@@ -318,6 +352,24 @@ class MainWindow(QtWidgets.QMainWindow):
 
         New items are offset a little so they do not sit exactly on top of each other.
         """
+        W, H = layout.width, layout.height
+        if item.HAS_POINTS:
+            off = 5.0 * (sum(1 for it in layout.items if it.HAS_POINTS) % 6)
+        if isinstance(item, M.ShapeItem):
+            if not ({'dx', 'dy'} & set(given)):
+                s = min(12.0, 0.2 * W, 0.2 * H)
+                item.dx, item.dy = {'arrow': (min(20.0, 0.3 * W), -min(10.0, 0.2 * H)),
+                                    'box': (1.5 * s, -s)}.get(item.kind, (0.0, s))
+            if 'x' not in given:
+                item.x = 0.35 * W + off
+            if 'y' not in given:
+                item.y = (0.4 if item.kind in ('circle', 'star') else 0.6) * H - off
+            return
+        if isinstance(item, M.LineItem):
+            if 'segments' not in given:
+                x, y, L = 0.3 * W + off, 0.5 * H - off, min(20.0, 0.3 * W)
+                item.segments = [[x, y, x + L, y]]
+            return
         if not item.HAS_BOX:
             if 'x' not in given:
                 item.x = 0.1 * layout.width
@@ -393,7 +445,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 # An image without DPI information has no physical size.
                 w = min(40.0, 0.45 * layout.width)
                 h = w * info['aspect']
-            item = cls(path=os.path.abspath(path), data=info['data'], data_format=info['data_format'],
+            item = cls(path='' if is_pasted_file(path) else os.path.abspath(path),
+                       data=info['data'], data_format=info['data_format'],
                        aspect=info['aspect'], w=w, h=h,
                        native_w=native[0] if native else None, native_h=native[1] if native else None)
             off = 5.0 * len(new)
@@ -408,7 +461,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 item.y = max(0.0, min(item.y, layout.height - h))
             new.append(item)
         if new:
-            text = f'Insert {os.path.basename(new[0].path)}' if len(new) == 1 else f'Insert {len(new)} files'
+            text = (f'Insert {os.path.basename(new[0].path) or new[0].TYPE}' if len(new) == 1
+                    else f'Insert {len(new)} files')
 
             def fn(layout):
                 for item in new:
@@ -421,12 +475,21 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, 'Insert', 'Could not insert:\n' + '\n'.join(errors))
         return new
 
-    # -- drag and drop ------------------------------------------------------------
+    # -- drag and drop, paste ----------------------------------------------------
     @staticmethod
     def dropped_files(mime):
-        if not mime.hasUrls():
-            return []
-        return [u.toLocalFile() for u in mime.urls() if u.isLocalFile() and os.path.isfile(u.toLocalFile())]
+        return mime_media_files(mime, macpasteboard.DRAG)
+
+    def paste(self):
+        """Insert an image or PDF from the clipboard (e.g. copied in LaTeXiT)."""
+        md = QtWidgets.QApplication.clipboard().mimeData()
+        paths = mime_media_files(md, macpasteboard.GENERAL) if md is not None else []
+        if paths:
+            self.handle_dropped(paths)
+        else:
+            formats = describe_formats(md, macpasteboard.GENERAL)
+            self.statusBar().showMessage('Nothing to paste: the clipboard has no image or PDF'
+                                         + (f' ({formats})' if formats else ''), 8000)
 
     def handle_dropped(self, paths, at=None):
         layouts = [p for p in paths if p.lower().endswith('.json')]
@@ -439,7 +502,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.add_media_files(media, at)
 
     def dragEnterEvent(self, event):
-        if self.dropped_files(event.mimeData()):
+        if mime_has_media(event.mimeData(), macpasteboard.DRAG):
             event.acceptProposedAction()
 
     def dropEvent(self, event):
@@ -464,8 +527,7 @@ class MainWindow(QtWidgets.QMainWindow):
         d.pop('id')
         new = type(item)(**d)
         new.name = ''
-        new.x += 5.0
-        new.y -= 5.0 if item.HAS_BOX else 0.0
+        new.translate(5.0, 0.0 if isinstance(item, M.TextItem) else -5.0)
         self.doc.edit(f'Duplicate {item.name}', lambda layout: layout.add(new))
         self.select(new.id)
 
@@ -623,6 +685,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def show_usage(self):
         UsageDialog(self).exec_()
 
+    def show_equations(self):
+        EquationDialog(self).exec_()
+
 
 def app_settings():
     """Editor preferences, stored in ~/.config/plot_layout/plot_layout.ini."""
@@ -681,13 +746,92 @@ class RenderDialog(QtWidgets.QDialog):
         try:
             render_skeleton(layout, buf, base_dir=self.win.doc.base_dir, dpi=dpi * dpr, format='png')
         except Exception as e:
-            self.info.setText(f'Error: {e}')
+            # LaTeX errors are long: show the first lines, the rest as a tooltip.
+            lines = [ln for ln in str(e).splitlines() if ln.strip()]
+            self.info.setText('Error: ' + ' '.join(lines[:2])[:300])
+            self.info.setToolTip(str(e))
             return
+        self.info.setToolTip('')
         pm = QtGui.QPixmap()
         pm.loadFromData(buf.getvalue(), 'PNG')
         pm.setDevicePixelRatio(dpr)
         self.label.setPixmap(pm)
         self.info.setText(f'{layout.width:g} × {layout.height:g} mm at {dpi:.0f} dpi')
+
+
+class EquationDialog(QtWidgets.QDialog):
+    """LaTeX that typesets equations in the figure's font (plot_layout.latex)."""
+
+    def __init__(self, win):
+        super().__init__(win)
+        from ..latex import equation_tex, latexit_settings
+        self.setWindowTitle('LaTeX for equations')
+        self.resize(720, 560)
+        layout = win.doc.layout
+        fixed = QtGui.QFontDatabase.systemFont(QtGui.QFontDatabase.FixedFont)
+        v = QtWidgets.QVBoxLayout(self)
+        intro = QtWidgets.QLabel(
+            'For equations the figure text can\'t do (e.g. colour inside an equation), '
+            'typeset them with LaTeX in the figure\'s font, then drop the PDF on the '
+            'preview (or paste it with Ctrl+V). It comes in at its actual size, so the font '
+            'size matches: don\'t scale it.')
+        intro.setWordWrap(True)
+        v.addWidget(intro)
+        tabs = QtWidgets.QTabWidget()
+        v.addWidget(tabs, 1)
+
+        def page(text, note, buttons):
+            w = QtWidgets.QWidget()
+            lay = QtWidgets.QVBoxLayout(w)
+            if note:
+                lab = QtWidgets.QLabel(note)
+                lab.setWordWrap(True)
+                lab.setTextInteractionFlags(Qt.TextSelectableByMouse)
+                lay.addWidget(lab)
+            edit = QtWidgets.QPlainTextEdit(text)
+            edit.setReadOnly(True)
+            edit.setFont(fixed)
+            lay.addWidget(edit, 1)
+            row = QtWidgets.QHBoxLayout()
+            row.addStretch(1)
+            for label, fn in buttons:
+                b = QtWidgets.QPushButton(label)
+                b.clicked.connect(fn)
+                row.addWidget(b)
+            lay.addLayout(row)
+            return w, edit
+
+        preamble, size = latexit_settings(layout)
+        w, self.latexit_edit = page(
+            preamble, f'In LaTeXiT, paste this as the preamble (Preferences → Templates, or the '
+                      f'preamble pane) and set the <b>font size to {size:g} pt</b>.',
+            [('Copy preamble', lambda: self._copy(self.latexit_edit))])
+        tabs.addTab(w, 'LaTeXiT')
+        self.latexit_size = size
+        w, self.tex_edit = page(
+            equation_tex(layout), 'A standalone file: replace the equation, run pdflatex, '
+                                  'and insert the PDF.',
+            [('Copy', lambda: self._copy(self.tex_edit)), ('Save as .tex…', self._save)])
+        tabs.addTab(w, 'Standalone .tex')
+        self.win = win
+        row = QtWidgets.QHBoxLayout()
+        row.addStretch(1)
+        close = QtWidgets.QPushButton('Close')
+        close.clicked.connect(self.accept)
+        row.addWidget(close)
+        v.addLayout(row)
+
+    @staticmethod
+    def _copy(edit):
+        QtWidgets.QApplication.clipboard().setText(edit.toPlainText())
+
+    def _save(self):
+        base = self.win.doc.base_dir or os.getcwd()
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, 'Save LaTeX file', os.path.join(base, 'equation.tex'), 'LaTeX (*.tex)')
+        if path:
+            with open(path, 'w') as f:
+                f.write(self.tex_edit.toPlainText())
 
 
 class UsageDialog(QtWidgets.QDialog):

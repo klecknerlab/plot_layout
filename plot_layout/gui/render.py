@@ -11,11 +11,13 @@ turned into a :class:`DisplayList` once per change and replayed on paint.
 """
 
 import math
+import os
 import re
 
 from .qt import QtCore, QtGui, Qt
 from ..units import PT
-from ..model import AxesItem, ColorbarItem, TextItem, ImageItem, PdfItem
+from .. import markup
+from ..model import AxesItem, ColorbarItem, TextItem, ImageItem, PdfItem, ShapeItem, LineItem
 
 QPointF, QRectF, QLineF = QtCore.QPointF, QtCore.QRectF, QtCore.QLineF
 
@@ -38,35 +40,76 @@ def _load_font_file(path):
     return _font_files[path]
 
 
-def resolve_font_family(style):
-    """Find the font file matplotlib would use for ``style`` and load it into Qt."""
+def resolve_font_families(style):
+    """Load the font files matplotlib would use for ``style`` into Qt.
+
+    Returns ``{(bold, italic): family}``; empty if they cannot be resolved.
+    """
     try:
         from ..mpl import resolve_font_files
-        regular, bold = resolve_font_files(style)
+        files = resolve_font_files(style) + resolve_font_files(style, italic=True)
     except Exception:
-        return None
-    family = _load_font_file(regular)
-    if bold != regular:
-        _load_font_file(bold)
-    return family
+        return {}
+    out = {}
+    for key, path in zip(((False, False), (True, False), (False, True), (True, True)), files):
+        family = _load_font_file(path)
+        if family:
+            out[key] = family
+    return out
+
+
+def _cm_families():
+    """Qt families of matplotlib's bundled Computer Modern (cmr10, cmb10)."""
+    import matplotlib
+    d = os.path.join(matplotlib.get_data_path(), 'fonts', 'ttf')
+    out = {}
+    for bold, name in ((False, 'cmr10.ttf'), (True, 'cmb10.ttf')):
+        family = _load_font_file(os.path.join(d, name))
+        if family:
+            out[(bold, False)] = out[(bold, True)] = family
+    return out
+
+
+def resolve_font_family(style):
+    """The Qt family of the regular font matplotlib would use (or None)."""
+    return resolve_font_families(style).get((False, False))
 
 
 class Fonts:
-    def __init__(self, style):
-        self.family = resolve_font_family(style) or QtGui.QFont().defaultFamily()
+    def __init__(self, style, families=None):
+        self.families = resolve_font_families(style) if families is None else families
+        self.family = self.families.get((False, False)) or QtGui.QFont().defaultFamily()
         self._cache = {}
+        #: With usetex, LaTeX draws the text (see simplify_tex).
+        self.usetex = bool(getattr(style, 'usetex', False))
+        #: Fonts for tick labels: with usetex these are math, so in the math
+        #: font (Computer Modern, unless the preamble makes math sans serif).
+        self.ticks = self
+        if families is None and self.usetex and not any(
+                p in (style.latex_preamble or '') for p in ('sansmath', 'sfmath')):
+            self.ticks = Fonts(style, _cm_families())
 
-    def get(self, weight='normal'):
-        """Return ``(QFont, QFontMetricsF, ascent_lp, descent_lp)`` at REF_PX."""
-        if weight not in self._cache:
-            f = QtGui.QFont(self.family)
+    def get(self, weight='normal', italic=False):
+        """Return ``(QFont, QFontMetricsF, ascent_lp, descent_lp)`` at REF_PX.
+
+        ``ascent_lp``/``descent_lp`` are those of the upright font, as in
+        matplotlib (which measures "lp" with the text's own font).
+        """
+        key = (weight, italic)
+        if key not in self._cache:
+            f = QtGui.QFont(self.families.get((weight == 'bold', italic), self.family))
             f.setPixelSize(REF_PX)
             f.setBold(weight == 'bold')
+            f.setItalic(italic)
             f.setHintingPreference(QtGui.QFont.PreferNoHinting)
             fm = QtGui.QFontMetricsF(f)
-            lp = fm.tightBoundingRect('lp')
-            self._cache[weight] = (f, fm, -lp.top(), lp.bottom())
-        return self._cache[weight]
+            if italic:
+                lp_asc, lp_desc = self.get(weight)[2:]
+            else:
+                lp = fm.tightBoundingRect('lp')
+                lp_asc, lp_desc = -lp.top(), lp.bottom()
+            self._cache[key] = (f, fm, lp_asc, lp_desc)
+        return self._cache[key]
 
 
 # ---------------------------------------------------------------------------
@@ -92,13 +135,25 @@ _SUP = str.maketrans('0123456789+-=()ni−', '⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻�
 _SUB = str.maketrans('0123456789+-=()−', '₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎₋')
 
 
+_ACCENTS = {'vec': '\u20d7', 'hat': '\u0302', 'widehat': '\u0302', 'bar': '\u0304',
+            'overline': '\u0305', 'dot': '\u0307', 'ddot': '\u0308', 'tilde': '\u0303',
+            'widetilde': '\u0303'}
+
+
 def _math(m):
     m = re.sub(r'\\(?:mathrm|mathbf|mathit|mathsf|mathtt|mathcal|text|mathdefault|operatorname)'
                r'\s*\{([^{}]*)\}', r'\1', m)
-    for cmd, rep in ((r'\,', ' '), (r'\;', ' '), (r'\:', ' '), (r'\ ', ' '),
+    for cmd, rep in ((r'\,', ' '), (r'\;', ' '), (r'\:', ' '), (r'\ ', ' '),
                      (r'\!', ''), (r'\quad', '  '), (r'\%', '%'), (r'\$', '$')):
         m = m.replace(cmd, rep)
-    m = re.sub(r'\\([A-Za-z]+)', lambda mo: _GREEK.get(mo.group(1), _SYMBOLS.get(mo.group(1), '')), m)
+    # Symbols first, keeping accent commands, so \vec{\omega} becomes \vec{ω}.
+    m = re.sub(r'\\([A-Za-z]+)', lambda mo: mo.group(0) if mo.group(1) in _ACCENTS else
+               _GREEK.get(mo.group(1), _SYMBOLS.get(mo.group(1), '')), m)
+    # Then accents, as combining characters after each character of the argument.
+    m = re.sub(r'\\(%s)(?![A-Za-z])\s*(?:\{([^{}]*)\}|([^\s{}\\]))' % '|'.join(_ACCENTS),
+               lambda mo: ''.join(c + _ACCENTS[mo.group(1)]
+                                  for c in (mo.group(2) or mo.group(3)) if not c.isspace()), m)
+    m = re.sub(r'\\(%s)(?![A-Za-z])' % '|'.join(_ACCENTS), '', m)   # accent without argument
     m = m.replace('-', '−')
     m = re.sub(r'\^\{([^{}]*)\}|\^(.)', lambda mo: (mo.group(1) or mo.group(2) or '').translate(_SUP), m)
     m = re.sub(r'_\{([^{}]*)\}|_(.)', lambda mo: (mo.group(1) or mo.group(2) or '').translate(_SUB), m)
@@ -115,6 +170,29 @@ def simplify_math(s):
     return ''.join(_math(p) if i % 2 else p.replace(r'\$', '$') for i, p in enumerate(parts))
 
 
+_TEX_TEXT = (('---', '—'), ('--', '–'), ('``', '“'), ("''", '”'), ('~', '\u00a0'),
+             (r'\%', '%'), (r'\&', '&'), (r'\#', '#'), (r'\_', '_'), (r'\{', '{'), (r'\}', '}'))
+
+
+def simplify_tex(s):
+    """Approximate LaTeX text (outside ``$...$``) for the preview, with usetex.
+
+    ``\\textbf{x}`` and the like show their argument, ``\\%`` shows %, and so on.
+    """
+    parts = re.split(r'((?<!\\)\$.*?(?<!\\)\$)', s)
+    for i in range(0, len(parts), 2):
+        p = parts[i]
+        while True:
+            q = re.sub(r'\\[A-Za-z]+\*?\s*\{([^{}]*)\}', r'\1', p)
+            if q == p:
+                break
+            p = q
+        for a, b in _TEX_TEXT:
+            p = p.replace(a, b)
+        parts[i] = re.sub(r'\\([A-Za-z]+)\s?', r'\1', p)
+    return ''.join(parts)
+
+
 # ---------------------------------------------------------------------------
 # Text placement
 # ---------------------------------------------------------------------------
@@ -127,14 +205,27 @@ class PlacedText:
     """
 
     def __init__(self, fonts, text, x, y, size, ha='left', va='baseline', rotation=0.0,
-                 weight='normal'):
-        font, fm, asc_lp, desc_lp = fonts.get(weight)
-        self.font = font
-        lines = simplify_math(str(text)).split('\n')
+                 weight='normal', rich=False):
+        _, _, asc_lp, desc_lp = fonts.get(weight)
+        text = str(text)
+        if rich:            # *italic* / **bold** markup (text items, panel labels)
+            line_runs = markup.parse(text)
+        else:
+            line_runs = [[(ln, False, False)] for ln in text.split('\n')]
         info = []
-        for ln in lines:
-            r = fm.tightBoundingRect(ln) if ln.strip() else QRectF()
-            info.append((ln, fm.horizontalAdvance(ln), max(asc_lp, -r.top()), max(desc_lp, r.bottom())))
+        for runs in line_runs:
+            pieces = []     # (font, text, x offset)
+            w, asc, desc = 0.0, asc_lp, desc_lp
+            for t, bold, italic in runs:
+                font, fm, _, _ = fonts.get('bold' if bold else weight, italic)
+                t = simplify_math(simplify_tex(t) if fonts.usetex else t)
+                if not t:
+                    continue
+                r = fm.tightBoundingRect(t) if t.strip() else QRectF()
+                pieces.append((font, t, w))
+                w += fm.horizontalAdvance(t)
+                asc, desc = max(asc, -r.top()), max(desc, r.bottom())
+            info.append((pieces, w, asc, desc))
         # Baselines (y down, first baseline at 0), following matplotlib's Text._get_layout.
         ys = [0.0]
         for i in range(1, len(info)):
@@ -155,8 +246,8 @@ class PlacedText:
         else:   # baseline: of the last line
             dy = -ys[-1]
         frac = {'left': 0.0, 'center': 0.5, 'right': 1.0}.get(ha, 0.0)
-        self.lines = [(offx + (width - w) * frac, y0 + dy, ln)
-                      for (ln, w, _, _), y0 in zip(info, ys)]
+        self.lines = [(offx + (width - w) * frac, y0 + dy, pieces)
+                      for (pieces, w, _, _), y0 in zip(info, ys)]
         s = size * PT / REF_PX
         t = QtGui.QTransform()
         t.translate(x, y)
@@ -169,10 +260,11 @@ class PlacedText:
     def paint(self, painter, color):
         painter.save()
         painter.setTransform(self.transform, True)
-        painter.setFont(self.font)
         painter.setPen(QtGui.QPen(color))
-        for lx, ly, ln in self.lines:
-            painter.drawText(QPointF(lx, ly), ln)
+        for lx, ly, pieces in self.lines:
+            for font, t, dx in pieces:
+                painter.setFont(font)
+                painter.drawText(QPointF(lx + dx, ly), t)
         painter.restore()
 
 
@@ -252,8 +344,8 @@ class DisplayList:
     def _grow(self, r):
         self.bounds = r if self.bounds.isNull() else self.bounds.united(r)
 
-    def line(self, x1, y1, x2, y2, width, color=BLACK):
-        self.ops.append(('line', QLineF(x1, y1, x2, y2), width, color))
+    def line(self, x1, y1, x2, y2, width, color=BLACK, dash=None):
+        self.ops.append(('line', QLineF(x1, y1, x2, y2), width, color, dash))
         self._grow(QRectF(QPointF(x1, y1), QPointF(x2, y2)).normalized()
                    .adjusted(-width, -width, width, width))
 
@@ -264,6 +356,14 @@ class DisplayList:
     def text(self, placed, color=BLACK):
         self.ops.append(('text', placed, color))
         self._grow(placed.bbox)
+
+    def path(self, path, fill, edge_width=0.0, edge=BLACK):
+        """A filled QPainterPath (scene mm); the outline, if any, has mitred corners."""
+        self.ops.append(('path', QtGui.QPainterPath(path), fill, edge_width, edge))
+        r = path.boundingRect()
+        # A mitred tip can stick out further than half the line width.
+        m = 2 * edge_width
+        self._grow(r.adjusted(-m, -m, m, m))
 
     def image(self, r, qimage):
         self.ops.append(('image', QRectF(r), qimage))
@@ -287,9 +387,11 @@ class DisplayList:
         for op in self.ops:
             kind = op[0]
             if kind == 'line':
-                _, ln, w, color = op
+                _, ln, w, color, dash = op
                 pen = QtGui.QPen(color, w)
                 pen.setCapStyle(Qt.FlatCap)
+                if dash and w > 0:
+                    pen.setDashPattern(dash)
                 painter.setPen(pen)
                 painter.drawLine(ln)
             elif kind == 'rect':
@@ -304,6 +406,16 @@ class DisplayList:
                 painter.drawRect(r)
             elif kind == 'text':
                 op[1].paint(painter, op[2])
+            elif kind == 'path':
+                _, path, fill, w, edge = op
+                if w > 0:
+                    pen = QtGui.QPen(edge, w)
+                    pen.setJoinStyle(Qt.MiterJoin)
+                    painter.setPen(pen)
+                else:
+                    painter.setPen(Qt.NoPen)
+                painter.setBrush(fill)
+                painter.drawPath(path)
             elif kind == 'image':
                 _, r, img = op
                 painter.drawImage(r, img)
@@ -395,7 +507,7 @@ def build_axis(dl, ctx, rect, side, majors, minors, show_labels, label):
         ha, va = {'bottom': ('center', 'top'), 'top': ('center', 'bottom'),
                   'left': ('right', 'center_baseline'), 'right': ('left', 'center_baseline')}[side]
         for f, txt in majors:
-            t = PlacedText(fonts, txt, *pos(f, off), s.tick_label_size, ha, va)
+            t = PlacedText(fonts.ticks, txt, *pos(f, off), s.tick_label_size, ha, va)
             dl.text(t)
             ext = max(ext, outward(t.bbox))
 
@@ -483,8 +595,62 @@ def build_text(ctx, item, geom=None):
     dl = DisplayList()
     t = PlacedText(ctx.fonts, item.text, x, ctx.H - y,
                    item.size if item.size else ctx.style.font_size,
-                   item.ha, item.va, item.rotation, item.weight)
+                   item.ha, item.va, item.rotation, item.weight, rich=True)
     dl.text(t, to_qcolor(item.color))
+    return dl
+
+
+def _alpha_colors(item, *colors):
+    """QColors for matplotlib colours; like matplotlib, ``alpha`` < 1 replaces their own."""
+    out = []
+    for c in colors:
+        q = QtGui.QColor(to_qcolor(c))
+        if item.alpha < 1 and q.alpha():
+            q.setAlphaF(max(0.0, item.alpha))
+        out.append(q)
+    return out
+
+
+def shape_scene_path(ctx, item, pts=None):
+    """The outline of a shape item as a QPainterPath in scene mm."""
+    kind, *geom = item.outline(pts)
+    path = QtGui.QPainterPath()
+    if kind == 'circle':
+        (cx, cy), r = geom
+        path.addEllipse(QPointF(cx, ctx.H - cy), r, r)
+    elif geom[0]:
+        path.addPolygon(QtGui.QPolygonF([QPointF(x, ctx.H - y) for x, y in geom[0]]))
+        path.closeSubpath()
+    return path
+
+
+def build_shape(ctx, item, pts=None):
+    dl = DisplayList()
+    path = shape_scene_path(ctx, item, pts)
+    if not path.isEmpty():
+        fill, edge = _alpha_colors(item, item.color if item.fill else 'none', item.edge_color)
+        dl.path(path, fill, item.edge_width * PT, edge)
+    return dl
+
+
+def _dash_pattern(style):
+    """matplotlib's dash pattern (in line widths) for a line style, or None."""
+    if style == 'solid':
+        return None
+    try:
+        from matplotlib import rcParams
+        return list(rcParams[f'lines.{style}_pattern'])
+    except Exception:
+        return {'dashed': [3.7, 1.6], 'dotted': [1, 1.65], 'dashdot': [6.4, 1.6, 1, 1.6]}.get(style)
+
+
+def build_lines(ctx, item, pts=None):
+    dl = DisplayList()
+    pts = pts if pts is not None else item.get_points()
+    color, = _alpha_colors(item, item.color)
+    dash = _dash_pattern(item.style)
+    for (x1, y1), (x2, y2) in zip(pts[0::2], pts[1::2]):
+        dl.line(x1, ctx.H - y1, x2, ctx.H - y2, item.width * PT, color, dash)
     return dl
 
 
@@ -495,7 +661,7 @@ def build_panel_label(dl, ctx, item, geom):
     s = ctx.style
     lx, ly = ctx.layout.panel_label_anchor(item, geom)
     dl.text(PlacedText(ctx.fonts, text, lx, ctx.H - ly, s.panel_label_size, 'left', 'top',
-                       weight=s.panel_label_weight))
+                       weight=s.panel_label_weight, rich=True))
 
 
 def build_item(ctx, item, geom=None):
@@ -509,6 +675,10 @@ def build_item(ctx, item, geom=None):
         dl = build_image(ctx, item, geom)
     elif isinstance(item, TextItem):
         dl = build_text(ctx, item, geom)
+    elif isinstance(item, ShapeItem):
+        dl = build_shape(ctx, item, geom)
+    elif isinstance(item, LineItem):
+        dl = build_lines(ctx, item, geom)
     else:
         dl = DisplayList()
     dl.finish()

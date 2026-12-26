@@ -1,12 +1,13 @@
 """The preview canvas: a QGraphicsScene in millimetres."""
 
+import math
 import os
 
 from .qt import QtCore, QtGui, QtWidgets, Qt, Signal
 from ..units import from_mm, to_mm
-from ..model import ImageItem
-from . import render
-from .snap import SnapSettings, Snapper, drag_geometry
+from ..model import ImageItem, ShapeItem, LineItem, TextItem
+from . import macpasteboard, media, render
+from .snap import SnapSettings, Snapper, drag_geometry, constrain_angle
 
 QPointF, QRectF = QtCore.QPointF, QtCore.QRectF
 
@@ -80,6 +81,8 @@ class ItemGfx(QtWidgets.QGraphicsItem):
         self._drag = None
         self._bounds = QRectF()
         self._hit = QRectF()
+        self._hit_path = None       # shapes and lines: their outline, instead of a rectangle
+        self._shape = None
         self.setAcceptHoverEvents(True)
 
     # -- model access -------------------------------------------------------
@@ -87,12 +90,18 @@ class ItemGfx(QtWidgets.QGraphicsItem):
         return self.pscene.doc.layout.get(self.item_id)
 
     def geom(self):
+        """The item's position: ``(x, y[, w, h])``, or the points of a shape or lines."""
         if self.drag_geom is not None:
             return self.drag_geom
         item = self.model_item()
-        if item.HAS_BOX:
-            return (item.x, item.y, item.w, item.h)
-        return (item.x, item.y)
+        if item.HAS_POINTS:
+            return [tuple(p) for p in item.get_points()]
+        return tuple(getattr(item, k) for k in item.GEOM)
+
+    def _scene_points(self):
+        """Scene positions of the points of a shape or lines."""
+        H = self.pscene.ctx.H
+        return [QPointF(x, H - y) for x, y in self.geom()]
 
     # -- building -----------------------------------------------------------
     def rebuild(self):
@@ -101,13 +110,26 @@ class ItemGfx(QtWidgets.QGraphicsItem):
             return
         ctx = self.pscene.ctx
         self.dl = render.build_item(ctx, item, self.geom())
+        self._hit_path = None
         if item.HAS_BOX:
             hit = render.scene_rect(ctx, self.geom())
+        elif item.HAS_POINTS:
+            pts = self._scene_points()
+            hit = QtGui.QPolygonF(pts).boundingRect()
+            if isinstance(item, ShapeItem):
+                path = render.shape_scene_path(ctx, item, self.geom())
+            else:
+                path = QtGui.QPainterPath()
+                for a, b in zip(pts[0::2], pts[1::2]):
+                    path.moveTo(a)
+                    path.lineTo(b)
+            self._hit_path = path
         else:
             hit = QRectF(self.dl.bounds)
         margin = (HANDLE_PX + 2) / max(self.pscene.px_per_mm, 1e-3)
         self.prepareGeometryChange()
         self._hit = hit
+        self._shape = self._points_shape(item) if self._hit_path is not None else None
         self._bounds = self.dl.bounds.united(hit).adjusted(-margin, -margin, margin, margin)
         self.update()
 
@@ -115,9 +137,27 @@ class ItemGfx(QtWidgets.QGraphicsItem):
         return self._bounds
 
     def shape(self):
+        if self._shape is not None:
+            return self._shape
         tol = GRAB_PX / max(self.pscene.px_per_mm, 1e-3)
         path = QtGui.QPainterPath()
         path.addRect(self._hit.adjusted(-tol, -tol, tol, tol))
+        return path
+
+    def _points_shape(self, item):
+        """Where a shape or lines can be grabbed: the shape (or the lines),
+        widened by the grab tolerance, plus the point handles."""
+        tol = GRAB_PX / max(self.pscene.px_per_mm, 1e-3)
+        stroker = QtGui.QPainterPathStroker()
+        width = item.width * render.PT if isinstance(item, LineItem) else 0.0
+        stroker.setWidth(max(2 * tol, width + tol))
+        stroke = stroker.createStroke(self._hit_path)
+        path = stroke if isinstance(item, LineItem) else self._hit_path.united(stroke)
+        r = HANDLE_PX / max(self.pscene.px_per_mm, 1e-3)
+        for p in self._scene_points():
+            handle = QtGui.QPainterPath()
+            handle.addEllipse(p, r, r)
+            path = path.united(handle)     # (adding it would cut a hole where they overlap)
         return path
 
     # -- painting -----------------------------------------------------------
@@ -129,7 +169,20 @@ class ItemGfx(QtWidgets.QGraphicsItem):
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
             painter.drawRect(self.dl.extent)
-        if self.pscene.selected == self.item_id:
+        if self.pscene.selected == self.item_id and self._hit_path is not None:
+            painter.setPen(QtGui.QPen(SELECT_COLOR, 0))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(self._hit_path)
+            pts = self._scene_points()
+            if isinstance(self.model_item(), ShapeItem):
+                painter.setPen(QtGui.QPen(SELECT_COLOR, 0, Qt.DashLine))
+                painter.drawLine(pts[0], pts[1])
+                painter.setPen(QtGui.QPen(SELECT_COLOR, 0))
+            painter.setBrush(QtGui.QColor('white'))
+            r = HANDLE_PX / 2 / max(self.pscene.px_per_mm, 1e-3)
+            for p in pts:
+                painter.drawEllipse(p, r, r)
+        elif self.pscene.selected == self.item_id:
             pen = QtGui.QPen(SELECT_COLOR, 0)
             painter.setPen(pen)
             painter.setBrush(Qt.NoBrush)
@@ -151,6 +204,12 @@ class ItemGfx(QtWidgets.QGraphicsItem):
         item = self.model_item()
         if item is None:
             return None
+        if item.HAS_POINTS:
+            # The nearest point within reach (an index), else the whole item.
+            r = HANDLE_PX / max(self.pscene.px_per_mm, 1e-3)
+            dists = [math.hypot(pos.x() - p.x(), pos.y() - p.y()) for p in self._scene_points()]
+            i = min(range(len(dists)), key=dists.__getitem__) if dists else None
+            return i if i is not None and dists[i] <= r else 'move'
         if not item.HAS_BOX:
             return 'move'
         tol = GRAB_PX / max(self.pscene.px_per_mm, 1e-3)
@@ -177,7 +236,8 @@ class ItemGfx(QtWidgets.QGraphicsItem):
     # -- interaction --------------------------------------------------------
     def hoverMoveEvent(self, event):
         h = self.handle_at(event.pos())
-        self.setCursor(CURSORS.get(h, Qt.ArrowCursor))
+        # A point of a shape or lines is an index.
+        self.setCursor(Qt.CrossCursor if isinstance(h, int) else CURSORS.get(h, Qt.ArrowCursor))
 
     def hoverLeaveEvent(self, event):
         self.unsetCursor()
@@ -192,7 +252,7 @@ class ItemGfx(QtWidgets.QGraphicsItem):
         unit = layout.display_unit
         snapper = Snapper(layout, self.item_id, self.pscene.snap, self.pscene.px_per_mm,
                           lambda v: round_to_unit(v, unit))
-        self._drag = (handle or 'move', event.scenePos(), self.geom(), snapper)
+        self._drag = ('move' if handle is None else handle, event.scenePos(), self.geom(), snapper)
         event.accept()
 
     def mouseMoveEvent(self, event):
@@ -203,6 +263,22 @@ class ItemGfx(QtWidgets.QGraphicsItem):
         d = event.scenePos() - start
         dx, dy = d.x(), -d.y()      # model y points up
         mods = event.modifiers()
+        if item.HAS_POINTS and handle != 'move':
+            # Shift: the direction from the partner point (the other end of the
+            # arrow or line) goes in steps of 45°, without snapping.
+            shift = bool(mods & Qt.ShiftModifier)
+            snapper.begin(disabled=shift or bool(mods & Qt.AltModifier))
+            g = drag_geometry(item, handle, g0, dx, dy, snapper)
+            if shift:
+                g[handle] = constrain_angle(g0[item.partner(handle)], g[handle])
+            self.drag_geom = g
+            self.pscene.set_guides(snapper.guides)
+            self.rebuild()
+            msg = self.pscene.describe(item, self.drag_geom)
+            if snapper.guides:
+                msg += '   snapped to: ' + ', '.join(g.label for g in snapper.guides)
+            self.pscene.status.emit(msg)
+            return
         if mods & Qt.ShiftModifier and handle == 'move':
             if abs(dx) > abs(dy):
                 dy = 0.0
@@ -211,7 +287,13 @@ class ItemGfx(QtWidgets.QGraphicsItem):
         # Alt (Option on macOS) temporarily disables snapping.
         snapper.begin(disabled=bool(mods & Qt.AltModifier))
         self.drag_geom = drag_geometry(item, handle, g0, dx, dy, snapper)
-        if mods & Qt.ShiftModifier and handle == 'move':
+        if mods & Qt.ShiftModifier and handle == 'move' and item.HAS_POINTS:
+            # Keep the constrained coordinates exactly where they were.
+            self.drag_geom = [(p0[0] if dx == 0.0 else p[0], p0[1] if dy == 0.0 else p[1])
+                              for p, p0 in zip(self.drag_geom, g0)]
+            snapper.guides = [gd for gd in snapper.guides
+                              if (gd.axis == 'x' and dx != 0.0) or (gd.axis == 'y' and dy != 0.0)]
+        elif mods & Qt.ShiftModifier and handle == 'move':
             # Keep the constrained coordinate exactly where it was.
             g = list(self.drag_geom)
             if dx == 0.0:
@@ -236,20 +318,29 @@ class ItemGfx(QtWidgets.QGraphicsItem):
         item = self.model_item()
         if geom is None or item is None:
             return
-        keys = ('x', 'y', 'w', 'h') if item.HAS_BOX else ('x', 'y')
         iid = self.item_id
+        if item.HAS_POINTS:
+            def fn(layout):
+                layout.get(iid).set_points(geom)
+            old = item.get_points()
+            d = [(a[0] - b[0], a[1] - b[1]) for a, b in zip(geom, old)]
+            moved = all(abs(e[0] - d[0][0]) < 1e-9 and abs(e[1] - d[0][1]) < 1e-9 for e in d)
+            verb = 'Move' if moved else 'Change'
+        else:
+            keys = item.GEOM
 
-        def fn(layout):
-            it = layout.get(iid)
-            for k, v in zip(keys, geom):
-                setattr(it, k, v)
-        verb = 'Move' if self._is_move(keys, geom, item) else 'Resize'
+            def fn(layout):
+                it = layout.get(iid)
+                for k, v in zip(keys, geom):
+                    setattr(it, k, v)
+            verb = 'Move' if self._is_move(keys, geom, item) else 'Resize'
         self.pscene.doc.edit(f'{verb} {item.name}', fn)
         self.rebuild()
 
     @staticmethod
     def _is_move(keys, geom, item):
-        return len(keys) == 2 or (abs(geom[2] - item.w) < 1e-9 and abs(geom[3] - item.h) < 1e-9)
+        return len(keys) == 2 or all(abs(v - getattr(item, k)) < 1e-9
+                                     for k, v in zip(keys[2:], geom[2:]))
 
 
 class PreviewScene(QtWidgets.QGraphicsScene):
@@ -277,7 +368,7 @@ class PreviewScene(QtWidgets.QGraphicsScene):
     def sync(self):
         layout = self.doc.layout
         s = layout.style
-        key = (s.font_family, s.font_names)
+        key = (s.font_family, s.font_names, s.usetex, s.usetex and s.latex_preamble)
         if key != self._font_key:
             self._fonts = render.Fonts(s)
             self._font_key = key
@@ -293,12 +384,16 @@ class PreviewScene(QtWidgets.QGraphicsScene):
             if iid not in ids:
                 g = self.gfx.pop(iid)
                 self.removeItem(g)
-        for z, iid in enumerate(ids):
+        for z, item in enumerate(layout.items):
+            iid = item.id
             g = self.gfx.get(iid)
             if g is None:
                 g = self.gfx[iid] = ItemGfx(self, iid)
                 self.addItem(g)
-            g.setZValue(z + 1)
+            # As in matplotlib: shapes and lines, and then text (figure-level
+            # artists) are drawn above all axes, whatever their place in the list.
+            layer = 2 if isinstance(item, TextItem) else 1 if item.HAS_POINTS else 0
+            g.setZValue(z + 1 + layer * len(ids))
             if g.drag_geom is None:
                 g.rebuild()
         if self.selected is not None and self.selected not in self.gfx:
@@ -329,6 +424,20 @@ class PreviewScene(QtWidgets.QGraphicsScene):
     def describe(self, item, geom):
         unit = self.doc.layout.display_unit
         f = lambda v: f'{from_mm(v, unit):.4g}'
+        if isinstance(item, ShapeItem):
+            (x, y), (x2, y2) = geom
+            dx, dy = x2 - x, y2 - y
+            if item.kind == 'box':
+                size = f'{f(abs(dx))} x {f(abs(dy))} {unit}'
+            elif item.kind == 'arrow':
+                size = f'length {f(math.hypot(dx, dy))} {unit}, angle {math.degrees(math.atan2(dy, dx)):.0f}°'
+            else:
+                size = f'diameter {f(math.hypot(dx, dy))} {unit}'
+            return f'{item.name}: ({f(x)}, {f(y)}) to ({f(x2)}, {f(y2)}) {unit}   ({size})'
+        if isinstance(item, LineItem):
+            xs, ys = [p[0] for p in geom], [p[1] for p in geom]
+            return (f'{item.name}: {len(geom) // 2} line(s) from x={f(min(xs))} to {f(max(xs))}, '
+                    f'y={f(min(ys))} to {f(max(ys))} {unit}')
         if len(geom) == 4:
             x, y, w, h = geom
             return (f'{item.name}: x={f(x)}, y={f(y)}, w={f(w)}, h={f(h)} {unit}   '
@@ -388,27 +497,17 @@ class PreviewView(QtWidgets.QGraphicsView):
 
     # -- drag and drop of files ----------------------------------------------
     # Handled here (not passed to the scene, which would refuse the drag).
-    @staticmethod
-    def _local_files(event):
-        md = event.mimeData()
-        if not md.hasUrls():
-            return []
-        return [u.toLocalFile() for u in md.urls() if u.isLocalFile()]
-
+    # Files, or PDF/image data dragged from another app (e.g. LaTeXiT).
     def dragEnterEvent(self, event):
-        if self._local_files(event):
+        if media.mime_has_media(event.mimeData(), macpasteboard.DRAG):
             event.acceptProposedAction()
         else:
             event.ignore()
 
-    def dragMoveEvent(self, event):
-        if self._local_files(event):
-            event.acceptProposedAction()
-        else:
-            event.ignore()
+    dragMoveEvent = dragEnterEvent
 
     def dropEvent(self, event):
-        files = [f for f in self._local_files(event) if os.path.isfile(f)]
+        files = media.mime_media_files(event.mimeData(), macpasteboard.DRAG)
         if not files:
             event.ignore()
             return
@@ -474,9 +573,7 @@ class PreviewView(QtWidgets.QGraphicsView):
             dy = {Qt.Key_Down: -step, Qt.Key_Up: step}.get(key, 0.0)
 
             def fn(layout):
-                it = layout.get(sel)
-                it.x += dx
-                it.y += dy
+                layout.get(sel).translate(dx, dy)
             item = doc.layout.get(sel)
             doc.edit(f'Nudge {item.name}', fn, merge_key=f'nudge.{sel}')
             g = self.pscene.gfx.get(sel)
